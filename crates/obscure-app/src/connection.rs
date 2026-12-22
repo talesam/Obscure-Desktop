@@ -107,8 +107,39 @@ struct SessionParams {
     dns: String,
     custom_rules: Vec<RouteRule>,
     config_override: Option<String>,
-    /// Started with the desktop, maybe before the network is up.
-    at_login: bool,
+}
+
+/// A connection asked for by the start of the program, maybe before the
+/// network is up. Dropped once it is up or the person takes over.
+pub struct Login {
+    policy: RestartPolicy,
+    next_try: Option<glib::JoinHandle<()>>,
+    monitor: gio::NetworkMonitor,
+    /// `None` once a network has come: to follow every change could go on
+    /// forever.
+    watch: Option<glib::SignalHandlerId>,
+    network_up: bool,
+}
+
+impl Login {
+    fn stop_waiting(&mut self) {
+        if let Some(next_try) = self.next_try.take() {
+            next_try.abort();
+        }
+    }
+
+    fn stop_watching(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            self.monitor.disconnect(watch);
+        }
+    }
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.stop_waiting();
+        self.stop_watching();
+    }
 }
 
 /// What the user last asked for.
@@ -201,6 +232,7 @@ mod imp {
         /// The session looks for a server by itself: until one answers, the
         /// selected one is not the one in use.
         pub choosing: Cell<bool>,
+        pub login: RefCell<Option<Login>>,
         /// The running latency test.
         pub latency_test: RefCell<Option<tokio::task::AbortHandle>>,
         /// Shown once by the first window (e.g. unreadable profiles file).
@@ -237,6 +269,7 @@ mod imp {
                 save_failed: Cell::new(false),
                 session: Cell::new(0),
                 choosing: Cell::new(false),
+                login: RefCell::new(None),
                 latency_test: RefCell::new(None),
                 startup_warning: RefCell::new(None),
             }
@@ -815,10 +848,11 @@ impl ConnectionManager {
         if !self.select(id) {
             return;
         }
+        self.imp().login.take();
         if self.busy() && !self.session_active() {
             // Chosen by hand while Automatic was still looking.
             self.stop_latency_test();
-            self.connect_selected(false);
+            self.connect_selected();
         } else {
             self.end_and(Wish::Reconnected);
         }
@@ -995,27 +1029,90 @@ impl ConnectionManager {
     }
 
     pub fn connect(&self) {
-        self.connect_with(false);
+        if self.wanted() {
+            return;
+        }
+        self.imp().login.take();
+        if self.session_active() {
+            self.set_wish(Wish::ConnectedAnew);
+        } else {
+            self.start();
+        }
     }
 
     /// Connects as soon as the program starts, with patience for a network
     /// that is not up yet.
     pub fn connect_at_login(&self) {
-        self.connect_with(true);
+        let monitor = gio::NetworkMonitor::default();
+        let watch = monitor.connect_network_changed(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, up| this.network_changed(up)
+        ));
+        self.imp().login.replace(Some(Login {
+            policy: RestartPolicy::default(),
+            next_try: None,
+            network_up: monitor.is_network_available(),
+            monitor,
+            watch: Some(watch),
+        }));
+        self.start();
     }
 
-    fn connect_with(&self, at_login: bool) {
-        if self.wanted() {
+    /// Starts the connection of the login over when the network comes.
+    fn network_changed(&self, up: bool) {
+        // The tunnel of a session is a network too, and so is told its end.
+        if self.session_active() && self.imp().profiles.borrow().apply_mode == ApplyMode::Tunnel {
+            return;
+        }
+        if let Some(login) = self.imp().login.borrow_mut().as_mut() {
+            let was_up = std::mem::replace(&mut login.network_up, up);
+            if !up || was_up || login.watch.is_none() {
+                return;
+            }
+            login.stop_watching();
+            login.stop_waiting();
+            login.policy.reset();
+        } else {
             return;
         }
         if self.session_active() {
-            self.set_wish(Wish::ConnectedAnew);
+            self.end_and(Wish::ConnectedAnew);
         } else {
-            self.start(at_login);
+            self.stop_latency_test();
+            self.start();
         }
     }
 
-    fn start(&self, at_login: bool) {
+    /// Tries the connection of the login again in a while. Returns `false`
+    /// when `failure` is not for want of a network or it was tried enough.
+    fn retry_login(&self, failure: &Error) -> bool {
+        let offline = matches!(
+            failure,
+            Error::NoAnswer | Error::Http(_) | Error::GeoMissing { .. }
+        );
+        let mut login = self.imp().login.borrow_mut();
+        if !offline {
+            *login = None;
+        }
+        let Some(login) = login.as_mut() else {
+            return false;
+        };
+        let Some(delay) = login.policy.next_delay() else {
+            return false;
+        };
+        login.next_try = Some(glib::spawn_future_local(clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                glib::timeout_future(delay).await;
+                this.start();
+            }
+        )));
+        true
+    }
+
+    fn start(&self) {
         self.set_wish(Wish::Connected);
         if self.imp().profiles.borrow().auto_select
             && self.imp().profiles.borrow().servers.len() > 1
@@ -1031,22 +1128,22 @@ impl ConnectionManager {
                     self,
                     move |mut fastest| {
                         fastest.truncate(AUTOMATIC_CANDIDATES);
-                        this.open_session(&fastest, at_login);
+                        this.open_session(&fastest);
                     }
                 ),
             );
             return;
         }
-        self.connect_selected(at_login);
+        self.connect_selected();
     }
 
-    fn connect_selected(&self, at_login: bool) {
-        self.open_session(&[], at_login);
+    fn connect_selected(&self) {
+        self.open_session(&[]);
     }
 
     /// Connects to the first of `fastest` that answers, or to the selected
     /// server when none of them is left.
-    fn open_session(&self, fastest: &[String], at_login: bool) {
+    fn open_session(&self, fastest: &[String]) {
         let params = {
             let p = self.imp().profiles.borrow();
             let candidate = |entry: &ServerEntry| {
@@ -1072,7 +1169,6 @@ impl ConnectionManager {
                 dns: p.dns.clone(),
                 custom_rules: p.custom_rules.clone(),
                 config_override: p.config_override.clone(),
-                at_login,
             })
         };
         let Some(params) = params else {
@@ -1124,9 +1220,10 @@ impl ConnectionManager {
     }
 
     pub fn disconnect(&self) {
+        self.imp().login.take();
         self.set_wish(Wish::Disconnected);
         if !self.stop_session() && self.busy() {
-            // Still choosing the fastest server.
+            // Still choosing the fastest server, or waiting for the network.
             self.stop_latency_test();
             self.set_busy(false);
             self.set_status_text(gettext("Disconnected"));
@@ -1155,6 +1252,10 @@ impl ConnectionManager {
                 self.push_log(format!("error: {err}"));
                 if ending {
                     self.finish_session(gettext("Disconnected"));
+                } else if self.retry_login(&err) {
+                    *self.imp().cmd_tx.borrow_mut() = None;
+                    self.set_progress_visible(false);
+                    self.set_status_text(gettext("Connecting…"));
                 } else {
                     let msg = error_message(&err);
                     self.finish_session(msg.clone());
@@ -1245,6 +1346,7 @@ impl ConnectionManager {
                     self.end_and(Wish::ConnectedAnew);
                     return;
                 }
+                self.imp().login.take();
                 self.imp().choosing.set(false);
                 self.select(&used.id);
                 self.set_progress_visible(false);
@@ -1297,8 +1399,8 @@ impl ConnectionManager {
             Wish::Connected => self.set_wish(Wish::Disconnected),
             // Same server: a settings change must not re-run the automatic
             // "fastest server" pick and switch servers.
-            Wish::Reconnected => self.connect_selected(false),
-            Wish::ConnectedAnew => self.start(false),
+            Wish::Reconnected => self.connect_selected(),
+            Wish::ConnectedAnew => self.start(),
         }
     }
 }
@@ -1444,7 +1546,7 @@ async fn run_session(
     // Dropping the future kills a half-started core (`kill_on_drop`) and the
     // polkit prompt.
     let ready = tokio::select! {
-        r = setup_with_patience(params, &manager, &supervisor, ui) => r,
+        r = setup_session(params, &manager, &supervisor, ui) => r,
         _ = cmds.recv() => return Ok(()),
     };
     // After the setup: in tunnel mode a download already running would lose its
@@ -1579,31 +1681,6 @@ struct InternalPorts {
     probe: Option<[u16; TARGETS.len()]>,
     /// Kept from other programs until the core listens.
     _held: Vec<tokio::net::TcpSocket>,
-}
-
-/// At login the network may still be missing: the restart policy says how
-/// often to try again.
-async fn setup_with_patience(
-    params: &SessionParams,
-    manager: &CoreManager,
-    supervisor: &Supervisor,
-    ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<Running> {
-    let mut policy = RestartPolicy::default();
-    loop {
-        let result = setup_session(params, manager, supervisor, ui).await;
-        let offline = matches!(
-            result,
-            Err(Error::NoAnswer | Error::Http(_) | Error::GeoMissing { .. })
-        );
-        if !(params.at_login && offline) {
-            return result;
-        }
-        let Some(delay) = policy.next_delay() else {
-            return result;
-        };
-        tokio::time::sleep(delay).await;
-    }
 }
 
 /// Writes the configuration of the session, with ports that are free now.

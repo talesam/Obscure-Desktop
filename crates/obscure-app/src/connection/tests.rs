@@ -72,6 +72,8 @@ fn in_own_home<F: Future<Output = ()>>(name: &str, scenario: impl FnOnce(Fixture
             format!("{}:/usr/bin:/bin", home.join("bin").display()),
         )
         .env("GSETTINGS_BACKEND", "memory")
+        // The network of this computer has no say in a test.
+        .env("GIO_USE_NETWORK_MONITOR", "base")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .status()
         .unwrap();
@@ -375,6 +377,80 @@ fn login_waits_for_network() {
         t.server_answers(true);
         until(10, || m.connected()).await;
         m.shutdown();
+    });
+}
+
+#[test]
+fn network_at_login_chooses_again() {
+    in_own_home("network_at_login_chooses_again", async |t| {
+        let ([dead, later], held) = free_ports().unwrap();
+        let m = t.manager(&[dead, later]);
+        t.mark(&format!("silent-{dead}"), true);
+        m.set_auto_select_from_ui(true);
+        m.connect_at_login();
+        until(5, || !t.starts().is_empty()).await;
+        let _up = TcpListener::bind(("127.0.0.1", later)).unwrap();
+        m.network_changed(false);
+        m.network_changed(true);
+        until(10, || m.connected()).await;
+        assert_eq!(t.starts(), [dead, later]);
+        m.shutdown();
+        drop(held);
+    });
+}
+
+#[test]
+fn network_at_login_starts_over_once() {
+    in_own_home("network_at_login_starts_over_once", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        until(5, || !t.starts().is_empty()).await;
+        for _ in 0..3 {
+            m.network_changed(false);
+            m.network_changed(true);
+            until(5, || t.starts().len() == 2).await;
+        }
+        pause(3000).await;
+        assert_eq!(t.starts().len(), 2);
+        m.disconnect();
+        until(5, || idle(&m)).await;
+    });
+}
+
+#[test]
+fn late_network_still_connects_login() {
+    in_own_home("late_network_still_connects_login", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        if let Some(login) = m.imp().login.borrow_mut().as_mut() {
+            login.policy.max_restarts = 0;
+        }
+        until(20, || idle(&m)).await;
+        assert!(m.last_error().is_some());
+        t.server_answers(true);
+        m.network_changed(false);
+        m.network_changed(true);
+        until(5, || m.connected()).await;
+        m.shutdown();
+    });
+}
+
+#[test]
+fn network_respects_disconnect() {
+    in_own_home("network_respects_disconnect", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        until(5, || !t.starts().is_empty()).await;
+        m.disconnect();
+        m.network_changed(false);
+        m.network_changed(true);
+        until(5, || idle(&m)).await;
+        pause(1000).await;
+        assert!(idle(&m));
+        assert_eq!(t.starts().len(), 1);
     });
 }
 
