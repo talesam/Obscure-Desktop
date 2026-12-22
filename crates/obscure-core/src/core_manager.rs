@@ -1759,7 +1759,11 @@ mod tests {
 
     #[tokio::test]
     async fn unfinished_test_blames_no_core() {
-        for (next, hangs) in [("kill -9 $$", false), ("exec sleep 30", true)] {
+        for (next, hangs) in [
+            ("kill -9 $$", false),
+            ("echo 'fatal error: out of memory'; exit 2", false),
+            ("exec sleep 30", true),
+        ] {
             let (_dir, mut mgr, config) = upgradable(ACCEPTS, "v26.10.1", next).await;
             mgr.test_limit = if hangs {
                 Duration::from_millis(500)
