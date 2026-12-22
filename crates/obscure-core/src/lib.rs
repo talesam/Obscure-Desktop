@@ -8,6 +8,7 @@ pub mod geoip;
 pub mod latency;
 pub mod links;
 pub mod paths;
+pub mod probe;
 pub mod profile;
 pub mod stats;
 pub mod subscription;

@@ -11,15 +11,16 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gio, glib::clone};
 use obscure_core::access::{AccessEvent, parse_access_line};
-use obscure_core::config::{ConfigOptions, build, with_api};
+use obscure_core::config::{ConfigOptions, PROBE_TAGS, TUN_NAME, build, with_api};
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
+use obscure_core::probe::{TARGETS, local_addresses, wait_for_answer};
 use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
 use obscure_core::supervisor::{CoreEvent, RestartPolicy, RunningCore, Supervisor, write_config};
 use obscure_core::sysproxy::SysProxy;
-use obscure_core::tun::{CapStatus, capabilities, grant};
+use obscure_core::tun::{CapStatus, capabilities, grant, wait_until_routed};
 use obscure_core::{Error, paths};
 
 use crate::humanize::error_message;
@@ -39,6 +40,10 @@ const AUTOMATIC_TESTS_AT_ONCE: usize = 64;
 /// How long Automatic waits for a faster server after the first answer.
 const AUTOMATIC_GRACE: Duration = Duration::from_millis(500);
 
+/// Leaves room for a slow first handshake with the server.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Boxed access event so it can travel through a GLib signal.
 #[derive(Clone, Debug, glib::Boxed)]
 #[boxed_type(name = "ObscureAccessEventBox")]
@@ -56,6 +61,7 @@ enum UiEvent {
         /// `false` when the desktop refused the system proxy.
         proxy_applied: bool,
     },
+    /// The core is starting, or being asked whether the server answers.
     Starting,
     AwaitingPermission,
     /// The core died and is being restarted (attempt number).
@@ -76,6 +82,8 @@ struct SessionParams {
     dns: String,
     custom_rules: Vec<RouteRule>,
     config_override: Option<String>,
+    /// Started with the desktop, maybe before the network is up.
+    at_login: bool,
 }
 
 /// What the user last asked for.
@@ -767,7 +775,7 @@ impl ConnectionManager {
         if self.busy() && !self.session_active() {
             // Chosen by hand while Automatic was still looking.
             self.stop_latency_test();
-            self.connect_selected();
+            self.connect_selected(false);
         } else {
             self.reconnect();
         }
@@ -818,6 +826,9 @@ impl ConnectionManager {
 
     fn push_log(&self, line: String) {
         if let Some(ev) = parse_access_line(&line) {
+            if PROBE_TAGS.contains(&ev.inbound.as_str()) {
+                return;
+            }
             {
                 let mut access = self.imp().access.borrow_mut();
                 if access.len() >= MAX_ACCESS_EVENTS {
@@ -915,6 +926,16 @@ impl ConnectionManager {
     }
 
     pub fn connect(&self) {
+        self.connect_with(false);
+    }
+
+    /// Connects as soon as the program starts, with patience for a network
+    /// that is not up yet.
+    pub fn connect_at_login(&self) {
+        self.connect_with(true);
+    }
+
+    fn connect_with(&self, at_login: bool) {
         if self.busy() || self.connected() {
             return;
         }
@@ -936,49 +957,40 @@ impl ConnectionManager {
                         if let Some(id) = fastest {
                             this.select(&id);
                         }
-                        this.connect_selected();
+                        this.connect_selected(at_login);
                     }
                 ),
             );
             return;
         }
-        self.connect_selected();
+        self.connect_selected(at_login);
     }
 
-    fn connect_selected(&self) {
-        let Some(entry) = self.imp().profiles.borrow().selected_entry().cloned() else {
+    fn connect_selected(&self, at_login: bool) {
+        let params = {
+            let p = self.imp().profiles.borrow();
+            p.selected_entry().map(|entry| SessionParams {
+                server: entry.server.clone(),
+                local_port: p.local_port,
+                route_preset: p.route_preset,
+                listed_domains: p.listed_domains.clone(),
+                apply_mode: p.apply_mode,
+                dns: p.dns.clone(),
+                custom_rules: p.custom_rules.clone(),
+                config_override: p.config_override.clone(),
+                at_login,
+            })
+        };
+        let Some(params) = params else {
             self.imp().wish.set(Wish::Disconnected);
             self.set_status_text(gettext("Choose a server to connect"));
             return;
-        };
-        let (local_port, preset, listed, apply_mode, dns, custom_rules, config_override) = {
-            let p = self.imp().profiles.borrow();
-            (
-                p.local_port,
-                p.route_preset,
-                p.listed_domains.clone(),
-                p.apply_mode,
-                p.dns.clone(),
-                p.custom_rules.clone(),
-                p.config_override.clone(),
-            )
         };
 
         self.imp().wish.set(Wish::Connected);
         self.set_busy(true);
         *self.imp().last_error.borrow_mut() = None;
         self.set_status_text(gettext("Connecting…"));
-
-        let params = SessionParams {
-            server: entry.server,
-            local_port,
-            route_preset: preset,
-            listed_domains: listed,
-            apply_mode,
-            dns,
-            custom_rules,
-            config_override,
-        };
 
         let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Cmd>(4);
@@ -1070,6 +1082,8 @@ impl ConnectionManager {
                 Progress::Done { version } => {
                     self.set_progress_visible(false);
                     self.push_log(format!("Xray {version} installed"));
+                    // The country list comes with it.
+                    self.resolve_countries();
                 }
             },
             UiEvent::Log(line) => self.push_log(line),
@@ -1154,7 +1168,7 @@ impl ConnectionManager {
         if again {
             // Same server: a settings change must not re-run the automatic
             // "fastest server" pick and switch servers.
-            self.connect_selected();
+            self.connect_selected(false);
         }
         again
     }
@@ -1230,13 +1244,10 @@ async fn actor(
 
     // Everything up to "connected" can be cancelled: dropping the future
     // kills a half-started core (`kill_on_drop`) and the polkit prompt.
-    let setup = setup_session(&params, &manager, &supervisor, &ui);
+    let setup = setup_with_patience(&params, &manager, &supervisor, &ui);
     let ready = tokio::select! {
         r = setup => r,
         _ = cmds.recv() => {
-            if system_proxy {
-                restore_proxy(&sysproxy, &ui).await;
-            }
             send(UiEvent::Disconnected);
             return;
         }
@@ -1244,22 +1255,15 @@ async fn actor(
     // After the setup: in tunnel mode a download already running would lose its
     // connection to the route change. A failed setup needs the updates more.
     tokio::spawn(refresh_engine(manager, ui.downgrade()));
-    let Ready {
-        mut core,
-        api_port,
-        cfg_path,
-    } = match ready {
+    let Ready { mut core, setup } = match ready {
         Ok(r) => r,
         Err(e) => {
-            if system_proxy {
-                restore_proxy(&sysproxy, &ui).await;
-            }
             send(UiEvent::Failed(e));
             return;
         }
     };
-    // Outside the cancellable setup: dropping `apply` halfway would leave its
-    // writes racing with the restore.
+    // Only for a server that answers, and outside the cancellable setup:
+    // dropping `apply` halfway would leave its writes racing with the restore.
     let mut proxy_applied = true;
     if system_proxy && let Err(e) = sysproxy.apply(params.local_port).await {
         // Not fatal: the local proxy works.
@@ -1272,7 +1276,7 @@ async fn actor(
         proxy_applied,
     });
 
-    let mut stats = StatsClient::new(api_port).ok();
+    let mut stats = StatsClient::new(setup.api_port).ok();
     let mut meter = RateMeter::default();
     let mut policy = RestartPolicy::default();
     let mut started_at = tokio::time::Instant::now();
@@ -1286,32 +1290,22 @@ async fn actor(
             Some(CoreEvent::Log(line)) = core.events.recv() => send(UiEvent::Log(line)),
             _ = tick.tick() => {
                 if let Some(status) = core.check_exit() {
-                    // Unexpected exit: restart with backoff or give up.
-                    let mut output = Vec::new();
-                    while let Ok(CoreEvent::Log(l)) = core.events.try_recv() {
-                        output.push(l);
-                    }
                     if started_at.elapsed() > Duration::from_secs(60) {
                         policy.reset();
                     }
-                    let Some(delay) = policy.next_delay() else {
-                        break Err(Error::CoreExited { status, output: output.join("\n") });
-                    };
-                    send(UiEvent::Log(format!("core exited ({status}); restarting in {delay:?}")));
-                    send(UiEvent::Restarting(policy.attempts()));
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
+                    let output = drain_log(&mut core, &ui);
+                    let crash = Error::CoreExited { status, output };
+                    let restarted = tokio::select! {
+                        r = restart_core(&supervisor, &setup, &params, &mut policy, crash, &ui) => r,
                         _ = cmds.recv() => break Ok(()),
-                    }
-                    match restart_core(&supervisor, &cfg_path, &params, &ui).await {
-                        Ok(c) => {
-                            core = c;
-                            started_at = tokio::time::Instant::now();
-                            meter = RateMeter::default();
-                            send(UiEvent::Connected { first: false, proxy_applied });
-                        }
+                    };
+                    match restarted {
+                        Ok(c) => core = c,
                         Err(e) => break Err(e),
                     }
+                    started_at = tokio::time::Instant::now();
+                    meter = RateMeter::default();
+                    send(UiEvent::Connected { first: false, proxy_applied });
                     continue;
                 }
                 // Bounded so a stuck stats call never delays Stop.
@@ -1360,15 +1354,43 @@ async fn refresh_engine(manager: CoreManager, ui: async_channel::WeakSender<UiEv
     }
 }
 
-/// What a successful setup hands to the session loop.
-struct Ready {
-    core: RunningCore,
+/// What every start of the core in a session shares.
+struct Setup {
     api_port: u16,
+    /// `None` with the user's own configuration, which has no such inbounds.
+    probe_ports: Option<[u16; TARGETS.len()]>,
     cfg_path: std::path::PathBuf,
 }
 
-/// Installs or upgrades the core, writes the config, gets tunnel permission,
-/// starts Xray and waits for the tunnel route.
+struct Ready {
+    core: RunningCore,
+    setup: Setup,
+}
+
+/// At login the network may still be missing: the restart policy says how
+/// often to try again.
+async fn setup_with_patience(
+    params: &SessionParams,
+    manager: &CoreManager,
+    supervisor: &Supervisor,
+    ui: &async_channel::Sender<UiEvent>,
+) -> obscure_core::Result<Ready> {
+    let mut policy = RestartPolicy::default();
+    loop {
+        let result = setup_session(params, manager, supervisor, ui).await;
+        let offline = matches!(result, Err(Error::NoAnswer | Error::Http(_)));
+        if !(params.at_login && offline) {
+            return result;
+        }
+        let Some(delay) = policy.next_delay() else {
+            return result;
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// Installs or upgrades the core, writes the config, gets tunnel permission
+/// and starts Xray.
 async fn setup_session(
     params: &SessionParams,
     manager: &CoreManager,
@@ -1385,17 +1407,20 @@ async fn setup_session(
         })
         .await?;
 
-    let [api_port] = free_ports()?;
+    let [api_port, first, second] = free_ports()?;
     let tunnel = params.apply_mode == ApplyMode::Tunnel;
+    let mut probe_ports = None;
     let cfg = match &params.config_override {
         Some(raw) => with_api(raw, api_port)?,
         None => {
+            probe_ports = Some([first, second]);
             let mut opts = ConfigOptions::new(&params.server);
             opts.local_port = params.local_port;
             opts.route_preset = params.route_preset;
             opts.listed_domains = &params.listed_domains;
             opts.dns = &params.dns;
             opts.api_port = Some(api_port);
+            opts.probe_ports = probe_ports;
             opts.tunnel = tunnel;
             opts.custom_rules = &params.custom_rules;
             build(&opts)
@@ -1450,62 +1475,82 @@ async fn setup_session(
         }
     }
 
-    send(UiEvent::Starting);
-    let core = supervisor.start(&cfg_path, params.local_port).await?;
-
-    if tunnel {
-        // Xray installs the address and routes right after start-up; only
-        // report "connected" once traffic really flows through the tunnel.
-        send(UiEvent::Log(
-            "tunnel: waiting for the route and a probe through it".into(),
-        ));
-        if let Err(e) = obscure_core::tun::wait_until_routed(
-            obscure_core::config::TUN_NAME,
-            &obscure_core::tun::PROBES,
-            Duration::from_secs(20),
-        )
-        .await
-        {
-            core.stop().await;
-            return Err(e);
-        }
-        send(UiEvent::Log(
-            "tunnel: route installed and traffic flowing".into(),
-        ));
-    }
-
-    Ok(Ready {
-        core,
+    let setup = Setup {
         api_port,
+        probe_ports,
         cfg_path,
-    })
+    };
+    send(UiEvent::Starting);
+    let core = start_core(supervisor, &setup, params, ui).await?;
+    Ok(Ready { core, setup })
 }
 
-/// Starts the core again after a crash. In tunnel mode "connected" again
-/// means routed again, exactly like the first start.
-async fn restart_core(
+/// Starts the core and makes sure the server answers through it.
+async fn start_core(
     supervisor: &Supervisor,
-    cfg_path: &std::path::Path,
+    setup: &Setup,
     params: &SessionParams,
     ui: &async_channel::Sender<UiEvent>,
 ) -> obscure_core::Result<RunningCore> {
-    let core = supervisor.start(cfg_path, params.local_port).await?;
-    if params.apply_mode == ApplyMode::Tunnel {
-        let _ = ui.send_blocking(UiEvent::Log(
-            "tunnel: waiting for the route after the restart".into(),
-        ));
-        if let Err(e) = obscure_core::tun::wait_until_routed(
-            obscure_core::config::TUN_NAME,
-            &obscure_core::tun::PROBES,
-            Duration::from_secs(20),
-        )
-        .await
-        {
-            core.stop().await;
-            return Err(e);
+    let mut core = supervisor.start(&setup.cfg_path, params.local_port).await?;
+    let Err(e) = wait_until_usable(setup, params).await else {
+        return Ok(core);
+    };
+    let exited = core.check_exit();
+    let output = drain_log(&mut core, ui);
+    core.stop().await;
+    Err(match exited {
+        Some(status) => Error::CoreExited { status, output },
+        None => e,
+    })
+}
+
+async fn wait_until_usable(setup: &Setup, params: &SessionParams) -> obscure_core::Result<()> {
+    let tunnel = params.apply_mode == ApplyMode::Tunnel;
+    if tunnel {
+        wait_until_routed(TUN_NAME, ROUTE_TIMEOUT).await?;
+    }
+    match setup.probe_ports {
+        Some(ports) => wait_for_answer(&local_addresses(ports), ANSWER_TIMEOUT).await,
+        // With the tunnel up, any connection goes through it.
+        None if tunnel => wait_for_answer(&TARGETS, ANSWER_TIMEOUT)
+            .await
+            .map_err(|_| Error::StartTimeout("tunnel: no traffic passes".into())),
+        None => Ok(()),
+    }
+}
+
+/// Starts the core again after `failure`, until it works or `policy` gives up.
+async fn restart_core(
+    supervisor: &Supervisor,
+    setup: &Setup,
+    params: &SessionParams,
+    policy: &mut RestartPolicy,
+    mut failure: Error,
+    ui: &async_channel::Sender<UiEvent>,
+) -> obscure_core::Result<RunningCore> {
+    while let Some(delay) = policy.next_delay() {
+        let reason = failure.to_string();
+        let reason = reason.lines().next().unwrap_or_default();
+        let _ = ui.send_blocking(UiEvent::Log(format!("{reason} restarting in {delay:?}")));
+        let _ = ui.send_blocking(UiEvent::Restarting(policy.attempts()));
+        tokio::time::sleep(delay).await;
+        match start_core(supervisor, setup, params, ui).await {
+            Ok(core) => return Ok(core),
+            Err(e) => failure = e,
         }
     }
-    Ok(core)
+    Err(failure)
+}
+
+/// Passes on the lines of a core that is gone or about to be, and returns them.
+fn drain_log(core: &mut RunningCore, ui: &async_channel::Sender<UiEvent>) -> String {
+    let mut output = Vec::new();
+    while let Ok(CoreEvent::Log(line)) = core.events.try_recv() {
+        let _ = ui.send_blocking(UiEvent::Log(line.clone()));
+        output.push(line);
+    }
+    output.join("\n")
 }
 
 /// Restores the system proxy if a backup exists (no-op otherwise).

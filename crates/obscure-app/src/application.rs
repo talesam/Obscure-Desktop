@@ -84,7 +84,7 @@ mod imp {
                 .get()
                 .is_some_and(|s| s.boolean("connect-on-start"))
             {
-                self.obj().manager().connect();
+                self.obj().manager().connect_at_login();
             }
         }
 

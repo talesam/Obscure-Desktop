@@ -9,7 +9,8 @@ use obscure_core::links::parse_link;
 use super::*;
 
 /// Stands for Xray: listens on every inbound of the configuration. The probe
-/// inbounds answer while the file `server-answers` exists next to it.
+/// inbounds answer while the file `server-answers` exists next to it, and
+/// nothing listens while `stuck` does.
 const FAKE_CORE: &str = r#"#!/bin/bash
 [ "$2" = -test ] && exit 0
 exec -a "$0" python3 -c '
@@ -19,6 +20,8 @@ home = os.path.dirname(sys.argv[2])
 config = json.load(open(sys.argv[1]))
 with open(home + "/starts", "a") as starts:
     starts.write("%s\n" % config["outbounds"][0]["settings"]["port"])
+if os.path.exists(home + "/stuck"):
+    signal.pause()
 def greet(conn):
     if conn.recv(1) and os.path.exists(home + "/server-answers"):
         conn.sendall(b"x")
@@ -125,6 +128,16 @@ impl Fixture {
             .map(|l| l.parse().unwrap())
             .collect()
     }
+
+    fn kill_core(&self) {
+        let recorded = std::fs::read_to_string(self.home.join("data/obscure/xray.pid")).unwrap();
+        let pid = recorded.split_whitespace().next().unwrap();
+        let killed = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+    }
 }
 
 fn server_id(m: &ConnectionManager, index: usize) -> String {
@@ -196,6 +209,93 @@ fn removed_server_ends_connecting() {
         until(10, || idle(&m)).await;
         pause(500).await;
         assert!(idle(&m));
+    });
+}
+
+#[test]
+fn silent_server_never_connects() {
+    in_own_home("silent_server_never_connects", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect();
+        let claimed = m.clone();
+        until(25, || {
+            assert!(!claimed.connected());
+            !claimed.busy()
+        })
+        .await;
+        assert_eq!(m.last_error(), Some(error_message(&Error::NoAnswer)));
+        assert!(!t.home.join("data/obscure/xray.pid").exists());
+    });
+}
+
+#[test]
+fn disconnect_stops_waiting_for_answer() {
+    in_own_home("disconnect_stops_waiting_for_answer", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        pause(500).await;
+        m.disconnect();
+        until(2, || idle(&m)).await;
+        assert_eq!(m.last_error(), None);
+    });
+}
+
+#[test]
+fn own_configuration_connects_unchecked() {
+    in_own_home("own_configuration_connects_unchecked", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.set_config_override(m.generated_config_json());
+        m.connect();
+        until(5, || m.connected()).await;
+        m.shutdown();
+    });
+}
+
+#[test]
+fn login_waits_for_network() {
+    in_own_home("login_waits_for_network", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        until(25, || t.starts().len() == 2).await;
+        t.server_answers(true);
+        until(10, || m.connected()).await;
+        m.shutdown();
+    });
+}
+
+#[test]
+fn disconnect_during_core_restart() {
+    in_own_home("disconnect_during_core_restart", async |t| {
+        let m = t.manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        std::fs::write(t.core().join("stuck"), "").unwrap();
+        t.kill_core();
+        until(10, || t.starts().len() == 2).await;
+        pause(500).await;
+        m.disconnect();
+        until(2, || idle(&m)).await;
+        assert_eq!(m.last_error(), None);
+    });
+}
+
+#[test]
+fn failed_restart_is_one_attempt() {
+    in_own_home("failed_restart_is_one_attempt", async |t| {
+        let m = t.manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        t.server_answers(false);
+        t.kill_core();
+        until(35, || t.starts().len() == 3).await;
+        t.server_answers(true);
+        until(10, || m.connected()).await;
+        m.shutdown();
     });
 }
 

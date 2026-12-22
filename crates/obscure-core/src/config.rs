@@ -7,10 +7,14 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::links::{Auth, Protocol, Security, Server, Transport, split_list, xhttp_extra_object};
+use crate::probe::TARGETS;
 use crate::profile::{RoutePreset, RouteRule, RuleTarget};
 
 /// TUN interface name created in tunnel mode.
 pub const TUN_NAME: &str = "obscure0";
+
+/// Tags of the inbounds the app probes the server through.
+pub const PROBE_TAGS: [&str; TARGETS.len()] = ["probe-1", "probe-2"];
 
 /// Everything needed to build a runtime configuration.
 #[derive(Debug, Clone)]
@@ -23,6 +27,9 @@ pub struct ConfigOptions<'a> {
     pub dns: &'a str,
     /// Enable the gRPC API (stats) on this port.
     pub api_port: Option<u16>,
+    /// Local ports that lead to [`TARGETS`] through the server, whatever the
+    /// rules say.
+    pub probe_ports: Option<[u16; TARGETS.len()]>,
     pub log_level: &'a str,
     /// Add the `tun` inbound (all system traffic). Needs capabilities.
     pub tunnel: bool,
@@ -39,6 +46,7 @@ impl<'a> ConfigOptions<'a> {
             listed_domains: &[],
             dns: "https://1.1.1.1/dns-query",
             api_port: None,
+            probe_ports: None,
             log_level: "warning",
             tunnel: false,
             custom_rules: &[],
@@ -116,6 +124,20 @@ fn inbounds(opts: &ConfigOptions) -> Value {
                 "autoOutboundsInterface": "auto"
             },
             "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": false }
+        }));
+    }
+    // A fixed destination each: nothing else can be reached through them.
+    for ((tag, target), port) in PROBE_TAGS
+        .iter()
+        .zip(TARGETS)
+        .zip(opts.probe_ports.into_iter().flatten())
+    {
+        list.push(json!({
+            "tag": tag,
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "dokodemo-door",
+            "settings": { "address": target.ip(), "port": target.port(), "network": "tcp" }
         }));
     }
     Value::Array(list)
@@ -202,11 +224,16 @@ fn routing(opts: &ConfigOptions) -> Value {
     // Never proxy the proxy itself. A `full:` domain rule never matches a
     // connection to an IP literal, so that case needs an `ip` rule.
     let own = &opts.server.address;
-    let mut rules = vec![if own.parse::<IpAddr>().is_ok() {
+    let mut rules = Vec::new();
+    if opts.probe_ports.is_some() {
+        // First, so that no other rule can fake or break the answer.
+        rules.push(json!({ "type": "field", "inboundTag": PROBE_TAGS, "outboundTag": "proxy" }));
+    }
+    rules.push(if own.parse::<IpAddr>().is_ok() {
         json!({ "type": "field", "ip": [ own ], "outboundTag": "direct" })
     } else {
         json!({ "type": "field", "domain": [ format!("full:{own}") ], "outboundTag": "direct" })
-    }];
+    });
     if opts.tunnel {
         // DNS from the system goes to Xray's resolver (DoH), not to the LAN resolver.
         rules.push(json!({ "type": "field", "inboundTag": ["tun-in"], "port": 53, "network": "udp,tcp", "outboundTag": "dns-out" }));
@@ -603,6 +630,42 @@ mod tests {
                 .iter()
                 .any(|r| r["outboundTag"] == "dns-out")
         );
+    }
+
+    #[test]
+    fn probe_reaches_only_its_targets() {
+        let s = parse_link(&format!("vless://{UUID}@1.1.1.1:443?security=none#T")).unwrap();
+        let rules = [RouteRule {
+            pattern: "8.8.8.8".into(),
+            target: RuleTarget::Direct,
+        }];
+        let mut opts = ConfigOptions::new(&s);
+        opts.probe_ports = Some([4001, 4002]);
+        opts.route_preset = RoutePreset::OnlyListed;
+        opts.custom_rules = &rules;
+        opts.tunnel = true;
+        let cfg = build(&opts);
+        let probes: Vec<_> = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| PROBE_TAGS.iter().any(|t| i["tag"] == *t))
+            .map(|i| {
+                assert_eq!(i["listen"], "127.0.0.1");
+                assert_eq!(i["protocol"], "dokodemo-door");
+                (i["port"].clone(), i["settings"]["address"].clone())
+            })
+            .collect();
+        assert_eq!(
+            probes,
+            [
+                (json!(4001), json!("1.1.1.1")),
+                (json!(4002), json!("8.8.8.8"))
+            ]
+        );
+        let first = &cfg["routing"]["rules"][0];
+        assert_eq!(first["inboundTag"], json!(PROBE_TAGS));
+        assert_eq!(first["outboundTag"], "proxy");
     }
 
     #[test]

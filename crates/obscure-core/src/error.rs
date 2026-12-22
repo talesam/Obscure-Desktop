@@ -43,6 +43,8 @@ pub enum Error {
     PortInUse(u16),
     #[error("Xray did not start listening on {0} in time")]
     StartTimeout(String),
+    #[error("nothing came back through the server")]
+    NoAnswer,
     #[error("system proxy error: {0}")]
     SysProxy(String),
     #[error("d-bus error: {0}")]

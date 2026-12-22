@@ -78,6 +78,7 @@ fn generated_configs_pass_xray_test() {
         let mut opts = ConfigOptions::new(&server);
         opts.route_preset = preset;
         opts.api_port = Some(10085);
+        opts.probe_ports = Some([10086, 10087]);
         opts.custom_rules = &rules;
         opts.listed_domains = &domains;
         let cfg = build(&opts);

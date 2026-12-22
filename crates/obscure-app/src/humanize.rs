@@ -43,6 +43,9 @@ pub fn error_message(err: &Error) -> String {
             port_in_use()
         }
         Error::CoreExited { .. } => gettext("The connection engine stopped unexpectedly."),
+        Error::NoAnswer => gettext(
+            "The server did not answer. Check your internet connection or choose another server.",
+        ),
         Error::StartTimeout(m) if m.starts_with("tunnel") => gettext(
             "The tunnel came up but no traffic passes through it. Check the connection log.",
         ),
