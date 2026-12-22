@@ -502,6 +502,35 @@ fn settled_login_ignores_network() {
 }
 
 #[test]
+fn login_ends_with_its_server() {
+    in_own_home("login_ends_with_its_server", async |t| {
+        // There is none yet.
+        let m = t.manager(&[]);
+        m.connect_at_login();
+        until(5, || idle(&m)).await;
+        let link = "vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@127.0.0.1";
+        for port in [1001, 1002] {
+            let server = parse_link(&format!("{link}:{port}?security=none#{port}")).unwrap();
+            m.imp().profiles.borrow_mut().add_servers([server]);
+        }
+        change_network(&m);
+        pause(700).await;
+        assert_eq!(t.starts(), [0; 0]);
+
+        // It goes away between two tries.
+        t.server_answers(false);
+        m.connect_at_login();
+        until(20, || !t.starts().is_empty() && !m.session_active()).await;
+        assert!(m.wanted());
+        m.remove_server(&m.profiles().selected.unwrap());
+        assert!(!m.wanted() && idle(&m));
+        change_network(&m);
+        pause(3000).await;
+        assert_eq!(t.starts().len(), 1);
+    });
+}
+
+#[test]
 fn own_tunnel_is_no_new_network() {
     in_own_home("own_tunnel_is_no_new_network", async |t| {
         let m = t.manager(&[1001]);

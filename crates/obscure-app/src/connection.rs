@@ -1045,9 +1045,14 @@ impl ConnectionManager {
         }
     }
 
-    /// `true` while the selected server is the one of the session.
+    /// `true` while the selected server is the one of the session, or the
+    /// one the login is to try again.
     fn uses_selected(&self) -> bool {
-        self.session_active() && !self.imp().choosing.get()
+        if self.session_active() {
+            !self.imp().choosing.get()
+        } else {
+            self.imp().login.borrow().is_some() && !self.imp().profiles.borrow().auto_select
+        }
     }
 
     /// Asks the session to end; `false` when there is none.
@@ -1209,6 +1214,7 @@ impl ConnectionManager {
             })
         };
         let Some(params) = params else {
+            self.imp().login.take();
             self.set_wish(Wish::Disconnected);
             self.set_busy(false);
             self.set_status_text(gettext("Choose a server to connect"));
