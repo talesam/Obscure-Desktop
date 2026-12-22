@@ -92,6 +92,10 @@ mod imp {
             &self,
             options: &glib::VariantDict,
         ) -> std::ops::ControlFlow<glib::ExitCode> {
+            if options.contains("version") {
+                println!("obscure {APP_VERSION}");
+                return std::ops::ControlFlow::Break(glib::ExitCode::SUCCESS);
+            }
             if options.contains("start-minimized") {
                 self.start_minimized.set(true);
             }
@@ -210,6 +214,14 @@ impl ObscureApplication {
             glib::OptionFlags::NONE,
             glib::OptionArg::None,
             &gettext("Start hidden in the tray (used by autostart)"),
+            None,
+        );
+        app.add_main_option(
+            "version",
+            glib::Char::from(0),
+            glib::OptionFlags::NONE,
+            glib::OptionArg::None,
+            &gettext("Show the version"),
             None,
         );
         app
