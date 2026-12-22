@@ -1163,10 +1163,12 @@ const SHADOWSOCKS_METHODS: [&str; 13] = [
 
 fn parse_shadowsocks(link: &str) -> Result<Server> {
     let body = &link["ss://".len()..];
-    // Legacy: ss://base64(method:password@host:port)#name
-    let (b64, frag) = body.split_once('#').unwrap_or((body, ""));
+    // Legacy: ss://base64(method:password@host:port)/?query#name
+    let (main, frag) = body.split_once('#').unwrap_or((body, ""));
+    let (b64, query) = main.split_once('?').unwrap_or((main, ""));
     if !b64.contains('@') {
-        let bytes = decode_base64_lenient(b64)
+        // The text ends with a port digit, which never encodes to a slash.
+        let bytes = decode_base64_lenient(b64.trim_end_matches('/'))
             .ok_or_else(|| Error::MalformedLink("legacy ss link is not base64".into()))?;
         let inner = String::from_utf8(bytes)
             .map_err(|_| Error::MalformedLink("legacy ss link is not text".into()))?;
@@ -1174,7 +1176,7 @@ fn parse_shadowsocks(link: &str) -> Result<Server> {
         let (userinfo, endpoint) = inner.trim().rsplit_once('@').ok_or_else(|| {
             Error::MalformedLink("legacy ss link without `method:password@host:port`".into())
         })?;
-        let p = parse_url_like(&format!("ss://{endpoint}#{frag}"))?;
+        let p = parse_url_like(&format!("ss://{endpoint}?{query}#{frag}"))?;
         return shadowsocks_server(&p, userinfo);
     }
     let p = parse_url_like(link)?;
@@ -2223,5 +2225,27 @@ mod tests {
         let s = parse_link("trojan://p%C3%A9@h.example:443#a%FFb").unwrap();
         assert!(matches!(&s.auth, Auth::Trojan { password } if password == "pé"));
         assert_eq!(s.name, "a\u{fffd}b");
+    }
+
+    #[test]
+    fn legacy_shadowsocks_accepts_a_query() {
+        let legacy = |tail: &str| {
+            let inner = STANDARD_NO_PAD.encode("aes-256-gcm:p/w?@h.example:9000");
+            parse_link(&format!("ss://{inner}{tail}"))
+        };
+        for tail in ["?type=tcp#N", "/?mail=a@b.example#N", "/#N", "?#N"] {
+            let s = legacy(tail).unwrap_or_else(|e| panic!("{tail}: {e}"));
+            assert_eq!((s.name.as_str(), s.port), ("N", 9000), "{tail}");
+            assert!(matches!(&s.auth,
+                Auth::Shadowsocks { password, .. } if password == "p/w?"));
+        }
+        for tail in [
+            "/?plugin=obfs-local%3Bobfs%3Dhttp#N",
+            "?type=ws#N",
+            "?security=tls",
+        ] {
+            let error = legacy(tail).unwrap_err().to_string();
+            assert!(!error.contains("base64"), "{tail}: {error}");
+        }
     }
 }
