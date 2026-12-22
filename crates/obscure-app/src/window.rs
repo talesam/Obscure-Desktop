@@ -100,7 +100,9 @@ mod imp {
     impl ObscureWindow {
         #[template_callback]
         fn on_back_to_automatic(&self, _banner: &adw::Banner) {
-            self.obj().drop_custom_config();
+            if let Some(toast) = drop_custom_config(self.obj().manager()) {
+                self.toast_overlay.add_toast(toast);
+            }
         }
 
         #[template_callback]
@@ -394,27 +396,6 @@ impl ObscureWindow {
 
     pub fn toast(&self, text: &str) {
         self.imp().toast_overlay.add_toast(plain_toast(text));
-    }
-
-    /// Goes back to the generated configuration; a toast can undo it.
-    fn drop_custom_config(&self) {
-        let Some(json) = self.manager().set_config_override(None) else {
-            return;
-        };
-        let toast = plain_toast(&gettext("Back to the automatic configuration."));
-        toast.set_button_label(Some(&gettext("Undo")));
-        toast.set_timeout(20);
-        toast.connect_button_clicked(clone!(
-            #[weak(rename_to = win)]
-            self,
-            move |_| {
-                // One set after that wins.
-                if !win.manager().custom_config() {
-                    win.manager().set_config_override(Some(json.clone()));
-                }
-            }
-        ));
-        self.imp().toast_overlay.add_toast(toast);
     }
 
     /// Shows `text` whole until the person closes it.
@@ -897,6 +878,26 @@ fn no_answer_message() -> String {
 
 pub fn plain_toast(text: &str) -> adw::Toast {
     adw::Toast::builder().title(text).use_markup(false).build()
+}
+
+/// Goes back to the generated configuration; the toast can undo it. `None`
+/// when no custom one was in force.
+pub fn drop_custom_config(manager: &ConnectionManager) -> Option<adw::Toast> {
+    let json = manager.set_config_override(None)?;
+    let toast = plain_toast(&gettext("Back to the automatic configuration."));
+    toast.set_button_label(Some(&gettext("Undo")));
+    toast.set_timeout(20);
+    toast.connect_button_clicked(clone!(
+        #[weak]
+        manager,
+        move |_| {
+            // One set after that wins.
+            if !manager.custom_config() {
+                manager.set_config_override(Some(json.clone()));
+            }
+        }
+    ));
+    Some(toast)
 }
 
 /// Largest file accepted by "Import from file" (same cap as subscriptions).

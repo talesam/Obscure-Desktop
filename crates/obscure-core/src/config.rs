@@ -1,7 +1,7 @@
 //! Generates the Xray `config.json` for a server and connection preferences.
 //! See docs/PLANO.md §3.4.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{Value, json};
 
@@ -99,6 +99,36 @@ pub fn with_api(raw: &str, port: u16) -> Result<Value> {
     fields.insert("api".into(), api(port));
     fields.entry("stats").or_insert_with(|| json!({}));
     Ok(Value::Object(fields))
+}
+
+/// `true` when one of the inbounds of `config` accepts connections to
+/// 127.0.0.1 on `port`, where the rest of Obscure expects the core.
+pub fn listens_on(config: &Value, port: u16) -> bool {
+    let inbounds = config["inbounds"].as_array();
+    inbounds.into_iter().flatten().any(|inbound| {
+        let local = match &inbound["listen"] {
+            Value::Null => true,
+            listen => listen
+                .as_str()
+                .and_then(|listen| listen.parse::<IpAddr>().ok())
+                .is_some_and(|ip| ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST),
+        };
+        local && port_list_has(&inbound["port"], port)
+    })
+}
+
+/// Xray writes ports as a number or as text like `"1080,2000-2100"`.
+fn port_list_has(ports: &Value, port: u16) -> bool {
+    let Some(list) = ports.as_str() else {
+        return ports.as_u64() == Some(port.into());
+    };
+    list.split(',').any(|range| {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        match (first.trim().parse::<u16>(), last.trim().parse::<u16>()) {
+            (Ok(first), Ok(last)) => (first..=last).contains(&port),
+            _ => false,
+        }
+    })
 }
 
 fn inbounds(opts: &ConfigOptions) -> Value {
@@ -689,6 +719,29 @@ mod tests {
         assert_eq!(kept["stats"]["x"], 1);
         assert_eq!(kept["api"]["listen"], "127.0.0.1:10085");
         assert_eq!(with_api("{}", 1).unwrap()["stats"], json!({}));
+    }
+
+    #[test]
+    fn own_configuration_needs_local_inbound() {
+        for (inbound, reached) in [
+            (json!({ "port": 2080 }), true),
+            (json!({ "port": 2080, "listen": "127.0.0.1" }), true),
+            (json!({ "port": "2080", "listen": "0.0.0.0" }), true),
+            (json!({ "port": "1080, 2000-2100", "listen": "::" }), true),
+            (json!({ "port": 1080 }), false),
+            (json!({ "port": "2081-2100" }), false),
+            (json!({ "port": 2080, "listen": "192.168.0.2" }), false),
+            (json!({ "port": 2080, "listen": "/run/xray.sock" }), false),
+            (json!({ "protocol": "tun" }), false),
+        ] {
+            let config = json!({ "inbounds": [{ "port": 1 }, inbound] });
+            assert_eq!(listens_on(&config, 2080), reached, "{config}");
+        }
+        for config in [json!({}), json!({ "inbounds": null }), json!([])] {
+            assert!(!listens_on(&config, 2080), "{config}");
+        }
+        let server = parse_link("trojan://p@example.org:443").unwrap();
+        assert!(listens_on(&build(&ConfigOptions::new(&server)), 2080));
     }
 
     #[test]

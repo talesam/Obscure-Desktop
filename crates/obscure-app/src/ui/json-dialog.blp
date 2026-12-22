@@ -5,24 +5,33 @@ template $ObscureJsonDialog: Adw.Dialog {
   title: _("Engine Configuration");
   content-width: 640;
   content-height: 620;
+  close-attempt => $on_close_attempt() swapped;
 
   child: Adw.ToolbarView {
     [top]
     Adw.HeaderBar {}
 
     [bottom]
-    ActionBar {
-      [start]
-      Button validate_button {
-        clicked => $on_validate_clicked() swapped;
+    Adw.WrapBox {
+      align: 1;
+      child-spacing: 6;
+      line-spacing: 6;
+      margin-top: 6;
+      margin-bottom: 6;
+      margin-start: 6;
+      margin-end: 6;
 
-        Adw.ButtonContent {
-          icon-name: "emblem-ok-symbolic";
-          label: _("Validate");
-        }
+      Button validate_button {
+        label: _("Validate");
+        clicked => $on_validate_clicked() swapped;
       }
 
-      [end]
+      Button reset_button {
+        label: _("Back to Automatic");
+        tooltip-text: _("Discard the custom configuration and let Obscure generate it again");
+        clicked => $on_reset_clicked() swapped;
+      }
+
       Button apply_button {
         label: _("Use This Configuration");
         clicked => $on_apply_clicked() swapped;
@@ -31,47 +40,66 @@ template $ObscureJsonDialog: Adw.Dialog {
           "suggested-action",
         ]
       }
-
-      [end]
-      Button reset_button {
-        label: _("Back to Automatic");
-        tooltip-text: _("Discard the custom configuration and let Obscure generate it again");
-        clicked => $on_reset_clicked() swapped;
-      }
     }
 
-    content: Box {
-      orientation: vertical;
+    content: Adw.ToastOverlay toast_overlay {
+      Stack stack {
+        StackPage {
+          name: "empty";
 
-      Adw.Banner banner {
-        title: _("Only change this if you know the Xray configuration format. A broken configuration stops connections.");
-        revealed: true;
-      }
-
-      ScrolledWindow {
-        vexpand: true;
-
-        TextView text_view {
-          monospace: true;
-          top-margin: 8;
-          bottom-margin: 8;
-          left-margin: 12;
-          right-margin: 12;
+          child: Adw.StatusPage {
+            icon-name: "network-server-symbolic";
+            description: _("Select a server first.");
+          };
         }
-      }
 
-      Label result_label {
-        wrap: true;
-        xalign: 0;
-        margin-start: 12;
-        margin-end: 12;
-        margin-top: 6;
-        margin-bottom: 6;
-        visible: false;
+        StackPage {
+          name: "editor";
 
-        styles [
-          "caption",
-        ]
+          child: Box {
+            orientation: vertical;
+
+            Adw.Banner banner {
+              title: _("Only change this if you know the Xray configuration format. A broken configuration stops connections.");
+              revealed: true;
+            }
+
+            ScrolledWindow {
+              vexpand: true;
+
+              TextView text_view {
+                accessibility {
+                  label: _("Engine Configuration");
+                }
+
+                buffer: TextBuffer buffer {
+                  modified-changed => $on_modified_changed() swapped;
+                };
+
+                monospace: true;
+                top-margin: 8;
+                bottom-margin: 8;
+                left-margin: 12;
+                right-margin: 12;
+              }
+            }
+
+            Label result_label {
+              wrap: true;
+              wrap-mode: word_char;
+              xalign: 0;
+              margin-start: 12;
+              margin-end: 12;
+              margin-top: 6;
+              margin-bottom: 6;
+              visible: false;
+
+              styles [
+                "caption",
+              ]
+            }
+          };
+        }
       }
     };
   };
