@@ -170,7 +170,7 @@ impl Transport {
             Some(h) if h.eq_ignore_ascii_case("http") => Ok(Self::Tcp {
                 header_type,
                 path,
-                host,
+                host: host.map(ascii_authorities).transpose()?,
             }),
             Some(h) => Err(Error::MalformedLink(format!("unknown tcp header `{h}`"))),
         }
@@ -576,6 +576,23 @@ fn ascii_host(host: String) -> Result<String> {
     }
 }
 
+/// [`ascii_host`] for a comma-separated list of hosts with optional ports.
+fn ascii_authorities(list: String) -> Result<String> {
+    if list.is_ascii() {
+        return Ok(list);
+    }
+    let converted: Vec<String> = split_list(&list)
+        .into_iter()
+        .map(|item| match item.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
+                Ok(format!("{}:{port}", ascii_host(host.to_owned())?))
+            }
+            _ => ascii_host(item),
+        })
+        .collect::<Result<_>>()?;
+    Ok(converted.join(","))
+}
+
 fn encode(s: &str) -> String {
     utf8_percent_encode(s, ENCODE_SET).to_string()
 }
@@ -602,7 +619,7 @@ fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
         "grpc" | "gun" => Transport::Grpc {
             service_name: opt(q, "serviceName"),
             mode: opt(q, "mode"),
-            authority: opt(q, "authority"),
+            authority: opt(q, "authority").map(ascii_authorities).transpose()?,
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: opt(q, "path"),
@@ -963,7 +980,10 @@ fn parse_vmess(link: &str) -> Result<Server> {
         "grpc" | "gun" => Transport::Grpc {
             service_name: non_empty(&j.path),
             mode: header_type,
-            authority: non_empty(&j.authority).or_else(|| non_empty(&j.host)),
+            authority: non_empty(&j.authority)
+                .or_else(|| non_empty(&j.host))
+                .map(ascii_authorities)
+                .transpose()?,
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: non_empty(&j.path),

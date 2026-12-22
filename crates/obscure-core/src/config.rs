@@ -946,4 +946,30 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn internationalized_hosts_become_ascii() {
+        let tcp = parse_link(&format!(
+            "vless://{UUID}@h.example:80?headerType=http&host=münchen.example:8080,B.example"
+        ))
+        .unwrap();
+        assert_eq!(
+            stream_settings(&tcp)["tcpSettings"]["header"]["request"]["headers"]["Host"],
+            json!(["xn--mnchen-3ya.example:8080", "B.example"])
+        );
+        let grpc = parse_link(&format!(
+            "vless://{UUID}@h.example:80?type=grpc&authority=münchen.example"
+        ))
+        .unwrap();
+        assert_eq!(
+            stream_settings(&grpc)["grpcSettings"]["authority"],
+            "xn--mnchen-3ya.example"
+        );
+        assert!(
+            parse_link(&format!(
+                "vless://{UUID}@h.example:80?headerType=http&host=é/é"
+            ))
+            .is_err()
+        );
+    }
 }
