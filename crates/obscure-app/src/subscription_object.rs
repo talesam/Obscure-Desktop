@@ -45,7 +45,12 @@ glib::wrapper! {
 }
 
 impl SubscriptionObject {
-    pub fn from_subscription(sub: &Subscription, server_count: usize) -> Self {
+    pub fn new(id: &str) -> Self {
+        glib::Object::builder().property("id", id).build()
+    }
+
+    /// Shows the stored `sub`; a running update stays shown.
+    pub fn update(&self, sub: &Subscription, server_count: usize) {
         let mut parts = vec![
             ngettext("%n server", "%n servers", server_count as u32)
                 .replace("%n", &server_count.to_string()),
@@ -71,12 +76,9 @@ impl SubscriptionObject {
                 parts.push(gettext("expires %d").replace("%d", &dt));
             }
         }
-        glib::Object::builder()
-            .property("id", &sub.id)
-            .property("name", &sub.name)
-            .property("subtitle", parts.join(" · "))
-            .property("fraction", fraction)
-            .property("has-quota", has_quota)
-            .build()
+        self.set_name(sub.name.as_str());
+        self.set_subtitle(parts.join(" · "));
+        self.set_fraction(fraction);
+        self.set_has_quota(has_quota);
     }
 }

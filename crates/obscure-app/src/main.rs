@@ -6,6 +6,7 @@ mod connections_dialog;
 mod humanize;
 mod import_dialog;
 mod json_dialog;
+mod list_model;
 mod log_dialog;
 mod preferences_dialog;
 mod qr;

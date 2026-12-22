@@ -27,18 +27,12 @@ mod imp {
         pub subtitle: RefCell<String>,
         #[property(get, set)]
         pub selected: Cell<bool>,
-        #[property(get, set)]
-        pub group: RefCell<String>,
         /// Milliseconds, or one of the LATENCY_* sentinels.
         #[property(get, set, default = -1)]
         pub latency_ms: Cell<i32>,
         /// ISO alpha-2 country code ("" when unknown).
         #[property(get, set)]
         pub country: RefCell<String>,
-        #[property(get, set)]
-        pub address: RefCell<String>,
-        #[property(get, set)]
-        pub port: Cell<u32>,
     }
 
     #[glib::object_subclass]
@@ -56,7 +50,15 @@ glib::wrapper! {
 }
 
 impl ServerObject {
-    pub fn from_entry(entry: &ServerEntry, selected: bool, group_name: Option<&str>) -> Self {
+    pub fn new(id: &str) -> Self {
+        glib::Object::builder()
+            .property("id", id)
+            .property("latency-ms", LATENCY_UNKNOWN)
+            .build()
+    }
+
+    /// Shows the stored `entry`; the latency stays.
+    pub fn update(&self, entry: &ServerEntry, selected: bool, group_name: Option<&str>) {
         let s = &entry.server;
         let mut subtitle = format!(
             "{} · {} · {}:{}",
@@ -68,17 +70,10 @@ impl ServerObject {
         if let Some(g) = group_name {
             subtitle = format!("{g} · {subtitle}");
         }
-        glib::Object::builder()
-            .property("id", &entry.id)
-            .property("name", &s.name)
-            .property("subtitle", subtitle)
-            .property("selected", selected)
-            .property("group", entry.group.clone().unwrap_or_default())
-            .property("latency-ms", LATENCY_UNKNOWN)
-            .property("country", entry.country.clone().unwrap_or_default())
-            .property("address", &s.address)
-            .property("port", u32::from(s.port))
-            .build()
+        self.set_name(s.name.as_str());
+        self.set_subtitle(subtitle);
+        self.set_selected(selected);
+        self.set_country(entry.country.as_deref().unwrap_or_default());
     }
 
     /// Flag emoji for the country, or `None` when unknown.

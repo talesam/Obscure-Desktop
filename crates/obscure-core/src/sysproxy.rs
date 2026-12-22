@@ -193,8 +193,9 @@ impl SysProxy {
     ///
     /// # Errors
     ///
-    /// [`Error::SysProxy`] when no supported desktop is found or none could be
-    /// written; [`Error::Io`] when the backup cannot be saved.
+    /// [`Error::SysProxy`] when no supported desktop is found, or when one
+    /// refuses the settings: what was written is undone. [`Error::Io`] when the
+    /// backup cannot be saved.
     pub async fn apply(&self, port: u16) -> Result<()> {
         let mut state = State::load_or_quarantine(&self.state_file)?;
         let mut backup = state.proxy_backup.take().unwrap_or_default();
@@ -225,24 +226,27 @@ impl SysProxy {
         state.proxy_backup = Some(backup);
         state.save(&self.state_file)?;
 
-        if has_gnome {
-            gnome_blocking(move || {
-                if let Some(g) = gnome_settings() {
-                    gnome_write(&g, port);
-                }
-            })
-            .await?;
+        let applied = Self::write_desktops(has_gnome, kde, port).await;
+        if applied.is_err()
+            && let Err(e) = self.restore().await
+        {
+            tracing::warn!("cannot roll back the system proxy: {e}");
+        }
+        applied
+    }
+
+    async fn write_desktops(gnome: bool, kde: bool, port: u16) -> Result<()> {
+        if gnome {
+            gnome_blocking(move || gnome_settings().map_or(Ok(()), |g| gnome_write(&g, port)))
+                .await
+                .flatten()?;
         }
         if kde && let Err(e) = kde_write(port).await {
-            if has_gnome {
-                // GNOME-family settings are applied; KDE apps just miss out.
-                tracing::warn!("KDE proxy settings not applied: {e}");
-            } else {
-                if let Err(re) = self.restore().await {
-                    tracing::warn!("cannot roll back the system proxy: {re}");
-                }
+            if !gnome {
                 return Err(e);
             }
+            // GNOME-family settings are applied; KDE apps just miss out.
+            tracing::warn!("KDE proxy settings not applied: {e}");
         }
         Ok(())
     }
@@ -360,28 +364,23 @@ fn gnome_read(g: &GnomeSettings) -> GnomeBackup {
     }
 }
 
-/// Logs a failed GSettings write instead of hiding it; a read-only key
-/// (locked-down schema) would otherwise look like success.
-fn check(result: std::result::Result<(), glib::BoolError>, key: &str) {
-    if let Err(e) = result {
-        tracing::warn!("gsettings: cannot set {key}: {e}");
-    }
-}
-
-fn gnome_write(g: &GnomeSettings, port: u16) {
-    let port = i32::from(port);
-    for s in [&g.http, &g.https, &g.socks] {
-        check(s.set_string("host", "127.0.0.1"), "host");
-        check(s.set_int("port", port), "port");
-    }
-    check(g.http.set_boolean("enabled", true), "http.enabled");
-    check(g.root.set_boolean("use-same-proxy", true), "use-same-proxy");
-    check(
-        g.root.set_strv("ignore-hosts", IGNORE_HOSTS),
-        "ignore-hosts",
-    );
-    check(g.root.set_string("mode", "manual"), "mode");
+/// Mode last: a refused key (a locked-down desktop) never enables half of it.
+fn gnome_write(g: &GnomeSettings, port: u16) -> Result<()> {
+    let write = || {
+        for s in [&g.http, &g.https, &g.socks] {
+            s.set_string("host", "127.0.0.1")?;
+            s.set_int("port", i32::from(port))?;
+        }
+        g.http.set_boolean("enabled", true)?;
+        g.root.set_boolean("use-same-proxy", true)?;
+        g.root.set_strv("ignore-hosts", IGNORE_HOSTS)
+    };
+    write().map_err(|e: glib::BoolError| {
+        Error::SysProxy(format!("gsettings: cannot set the proxy: {e}"))
+    })?;
+    gnome_set_mode(g, "manual")?;
     gio::Settings::sync();
+    Ok(())
 }
 
 fn gnome_set_mode(g: &GnomeSettings, mode: &str) -> Result<()> {

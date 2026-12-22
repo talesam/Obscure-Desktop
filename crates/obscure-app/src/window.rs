@@ -503,9 +503,12 @@ impl ObscureWindow {
         let sub = item
             .downcast_ref::<SubscriptionObject>()
             .expect("SubscriptionObject");
-        let row = adw::ActionRow::builder()
-            .title(sub.name())
-            .subtitle(sub.subtitle())
+        let row = adw::ActionRow::new();
+        sub.bind_property("name", &row, "title")
+            .sync_create()
+            .build();
+        sub.bind_property("subtitle", &row, "subtitle")
+            .sync_create()
             .build();
 
         let bar = gtk::LevelBar::builder()
@@ -567,12 +570,12 @@ impl ObscureWindow {
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .build();
-        let id = sub.id();
-        let name = sub.name();
         remove.connect_clicked(clone!(
             #[weak(rename_to = win)]
             self,
-            move |_| win.confirm_remove_subscription(&id, &name)
+            #[weak]
+            sub,
+            move |_| win.confirm_remove_subscription(&sub.id(), &sub.name())
         ));
         row.add_suffix(&remove);
         row.upcast()
@@ -646,10 +649,14 @@ impl ObscureWindow {
 
     fn build_server_row(&self, item: &glib::Object) -> gtk::Widget {
         let server = item.downcast_ref::<ServerObject>().expect("ServerObject");
-        let row = adw::ActionRow::builder()
-            .title(server.name())
-            .subtitle(server.subtitle())
-            .activatable(true)
+        let row = adw::ActionRow::builder().activatable(true).build();
+        server
+            .bind_property("name", &row, "title")
+            .sync_create()
+            .build();
+        server
+            .bind_property("subtitle", &row, "subtitle")
+            .sync_create()
             .build();
 
         let flag = gtk::Label::builder()

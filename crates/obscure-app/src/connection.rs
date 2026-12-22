@@ -22,6 +22,7 @@ use obscure_core::tun::{CapStatus, capabilities, grant};
 use obscure_core::{Error, paths};
 
 use crate::humanize::error_message;
+use crate::list_model;
 use crate::runtime::runtime;
 use crate::server_object::{LATENCY_FAILED, LATENCY_TESTING, ServerObject};
 use crate::subscription_object::SubscriptionObject;
@@ -125,8 +126,6 @@ mod imp {
         pub profiles: RefCell<Profiles>,
         pub servers: gio::ListStore,
         pub subscriptions: gio::ListStore,
-        /// Last latency result per server id (survives list rebuilds).
-        pub latency: RefCell<HashMap<String, i32>>,
         pub log: RefCell<VecDeque<String>>,
         pub access: RefCell<VecDeque<AccessEvent>>,
         pub cmd_tx: RefCell<Option<tokio::sync::mpsc::Sender<Cmd>>>,
@@ -164,7 +163,6 @@ mod imp {
                 profiles: RefCell::new(Profiles::default()),
                 servers: gio::ListStore::new::<ServerObject>(),
                 subscriptions: gio::ListStore::new::<SubscriptionObject>(),
-                latency: RefCell::new(HashMap::new()),
                 log: RefCell::new(VecDeque::new()),
                 access: RefCell::new(VecDeque::new()),
                 cmd_tx: RefCell::new(None),
@@ -254,42 +252,57 @@ impl ConnectionManager {
         }
     }
 
-    /// Rebuilds the list models and derived properties from `profiles`.
+    /// Brings the list models and derived properties up to date with `profiles`.
     fn sync_from_profiles(&self) {
         let imp = self.imp();
         let profiles = imp.profiles.borrow();
-        let latency = imp.latency.borrow();
-        let group_name = |id: &Option<String>| -> Option<String> {
-            id.as_deref()
-                .and_then(|g| profiles.subscription(g))
-                .map(|s| s.name.clone())
-        };
-        let objects: Vec<ServerObject> = profiles
+        let selected = profiles.selected.as_deref();
+        let mut shown: HashMap<String, ServerObject> = imp
+            .servers
+            .iter::<ServerObject>()
+            .flatten()
+            .map(|o| (o.id(), o))
+            .collect();
+        let servers: Vec<glib::Object> = profiles
             .servers
             .iter()
-            .map(|e| {
-                let obj = ServerObject::from_entry(
-                    e,
-                    profiles.selected.as_deref() == Some(&e.id),
-                    group_name(&e.group).as_deref(),
+            .map(|entry| {
+                let object = shown
+                    .remove(&entry.id)
+                    .unwrap_or_else(|| ServerObject::new(&entry.id));
+                let group = entry
+                    .group
+                    .as_deref()
+                    .and_then(|g| profiles.subscription(g));
+                object.update(
+                    entry,
+                    selected == Some(&entry.id),
+                    group.map(|g| g.name.as_str()),
                 );
-                if let Some(ms) = latency.get(&e.id) {
-                    obj.set_latency_ms(*ms);
-                }
-                obj
+                object.upcast()
             })
             .collect();
-        imp.servers.remove_all();
-        imp.servers.extend_from_slice(&objects);
+        list_model::sync(&imp.servers, &servers);
 
-        let subs: Vec<SubscriptionObject> = profiles
+        let mut shown: HashMap<String, SubscriptionObject> = imp
+            .subscriptions
+            .iter::<SubscriptionObject>()
+            .flatten()
+            .map(|o| (o.id(), o))
+            .collect();
+        let subscriptions: Vec<glib::Object> = profiles
             .subscriptions
             .iter()
-            .map(|s| SubscriptionObject::from_subscription(s, profiles.servers_in_group(&s.id)))
+            .map(|sub| {
+                let object = shown
+                    .remove(&sub.id)
+                    .unwrap_or_else(|| SubscriptionObject::new(&sub.id));
+                object.update(sub, profiles.servers_in_group(&sub.id));
+                object.upcast()
+            })
             .collect();
-        imp.subscriptions.remove_all();
-        imp.subscriptions.extend_from_slice(&subs);
-        self.set_has_subscriptions(!subs.is_empty());
+        list_model::sync(&imp.subscriptions, &subscriptions);
+        self.set_has_subscriptions(!subscriptions.is_empty());
 
         self.set_has_servers(!profiles.servers.is_empty());
         self.set_selected_name(
@@ -616,7 +629,6 @@ impl ConnectionManager {
     }
 
     fn set_latency(&self, id: &str, ms: i32) {
-        self.imp().latency.borrow_mut().insert(id.to_owned(), ms);
         let store = &self.imp().servers;
         for i in 0..store.n_items() {
             if let Some(obj) = store.item(i).and_downcast::<ServerObject>()
