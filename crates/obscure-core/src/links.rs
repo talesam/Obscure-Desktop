@@ -1167,7 +1167,9 @@ fn parse_shadowsocks(link: &str) -> Result<Server> {
         let (userinfo, endpoint) = inner.trim().rsplit_once('@').ok_or_else(|| {
             Error::MalformedLink("legacy ss link without `method:password@host:port`".into())
         })?;
-        let p = parse_url_like(&format!("ss://{endpoint}?{query}#{frag}"))?;
+        let endpoint = endpoint.split('#').next().unwrap_or_default();
+        let separator = if endpoint.contains('?') { '&' } else { '?' };
+        let p = parse_url_like(&format!("ss://{endpoint}{separator}{query}#{frag}"))?;
         return shadowsocks_server(&p, userinfo);
     }
     let p = parse_url_like(link)?;
@@ -2270,5 +2272,22 @@ mod tests {
         let parsed = s.clone();
         s.repair_hosts();
         assert_eq!(s, parsed);
+    }
+
+    #[test]
+    fn legacy_endpoint_cannot_hide_plugin() {
+        let legacy = |endpoint: &str, tail: &str| {
+            let inner = STANDARD.encode(format!("aes-256-gcm:pw@{endpoint}"));
+            parse_link(&format!("ss://{inner}{tail}"))
+        };
+        for (endpoint, tail) in [
+            ("h.example:1#x", "?plugin=obfs-local"),
+            ("h.example:1#x", "?type=ws#N"),
+            ("h.example:1/?a=b", "?plugin=obfs-local"),
+            ("h.example:1/?plugin=obfs-local#x", "?a=b"),
+        ] {
+            assert!(legacy(endpoint, tail).is_err(), "{endpoint} {tail}");
+        }
+        assert_eq!(legacy("h.example:1#x", "#N").unwrap().name, "N");
     }
 }
