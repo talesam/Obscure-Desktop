@@ -1392,7 +1392,7 @@ async fn setup_session(
         ));
         if let Err(e) = obscure_core::tun::wait_until_routed(
             obscure_core::config::TUN_NAME,
-            ("1.1.1.1", 443),
+            &obscure_core::tun::PROBES,
             Duration::from_secs(20),
         )
         .await
@@ -1427,7 +1427,7 @@ async fn restart_core(
         ));
         if let Err(e) = obscure_core::tun::wait_until_routed(
             obscure_core::config::TUN_NAME,
-            ("1.1.1.1", 443),
+            &obscure_core::tun::PROBES,
             Duration::from_secs(20),
         )
         .await
