@@ -22,7 +22,7 @@
 Princípios de UX (inegociáveis):
 1. **Tela principal sem jargão.** Nada de "REALITY", "XTLS-Vision", "SNI", "outbound" na tela inicial. Isso fica em *Avançado*.
 2. **Um botão.** Conectar/Desconectar é a ação central. Tudo o mais é secundário.
-3. **Funciona sem root.** A GUI nunca roda privilegiada. Modo padrão é proxy de sistema. TUN é opcional e pede permissão uma vez, de forma limpa (polkit).
+3. **Funciona sem root.** A GUI nunca roda privilegiada. Modo padrão é proxy de sistema. TUN é opcional e pede permissão pelo polkit, de novo a cada atualização do motor.
 4. **Nunca deixa o sistema quebrado.** Proxy de sistema é restaurado ao sair, ao travar e no próximo início (estado anterior salvo em disco).
 5. **Erros em português humano.** "O servidor não respondeu" em vez de stack trace do Xray. Log bruto disponível, mas escondido.
 6. **Adaptativo.** Funciona de 360 px a 4K (AdwBreakpoint), tema claro/escuro/accent do sistema.
@@ -134,7 +134,7 @@ Obscure-Desktop/
 │   ├── io.github.talesam.Obscure.gschema.xml.in
 │   └── io.github.talesam.Obscure.policy.in       # polkit (fase 4)
 ├── po/  (POTFILES.in, LINGUAS, pt_BR.po, en.po)
-├── pkgbuild/PKGBUILD + pkgbuild.install   # padrão BigCommunity (pkgver por data, usado pelo CI/CD)
+├── pkgbuild/PKGBUILD                      # padrão BigCommunity (pkgver por data, usado pelo CI/CD)
 ├── docs/PLANO.md  (este)
 └── .github/workflows/ (ci.yml: fmt+clippy+test; flatpak.yml)
 ```
@@ -302,6 +302,36 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
 
 ## 8. Registro de progresso e pendências
 
+### Revisão geral 2026-12-22 (o que mudou para quem usa)
+- **Conexão:** "Conectado" só com servidor que responde (bloco seguinte). Porta local ocupada é
+  avisada antes de iniciar o motor. Ao desconectar, os ajustes de proxy que a pessoa mudou no meio
+  do caminho ficam como ela deixou.
+- **Motor:** a versão nova é baixada em segundo plano e só substitui a que funciona depois de aceitar
+  a configuração. Uma versão recusada espera a próxima do Xray; o modo túnel a tenta de novo. Outras
+  contas do computador não leem nem executam o motor.
+- **Servidores e assinaturas:** o servidor escolhido e o nome dado pela pessoa sobrevivem quando o
+  painel muda as configurações (endereço, credencial e nome comparados). Nomes vindos de fora são
+  limpos e limitados a 100 caracteres. Entrada ilegível sai sozinha, com aviso e cópia do arquivo.
+  Links que o Xray não consegue usar são recusados na importação.
+- **DNS:** só `https://` é aceito. Um endereço antigo sem `https://` é mantido e marcado em vermelho.
+- **Janela:** falhas ficam na tela até serem lidas, cada linha e estado tem nome para leitor de tela,
+  e uma configuração personalizada em vigor aparece num aviso, com volta ao automático e "Desfazer".
+- **Diálogos:** cabem em 360 px e com texto 1,5×. "Adicionar servidor" diz quando deixa de fora um
+  endereço da web colado com links, e Tab sai do campo. Renomear atualiza título, QR code e link.
+  Retomar "Conexões ao vivo" mostra o que passou durante a pausa, com cores do tema (contraste mínimo
+  medido: 5,6:1, claro e escuro). Log vazio não entra no texto copiado.
+- **Editor do motor:** exige um inbound na porta local (`config::listens_on`), avisa antes de descartar
+  alterações e "Voltar ao automático" pode ser desfeito por 20 s.
+- **Linha de comando e pacote:** `--version`; log em stderr. O PKGBUILD depende de `polkit` (`pkexec`) e
+  compila e testa sem rede depois do `prepare()`.
+- **Pendente de teste manual:** túnel real com senha, proxy em sessões reais do KDE e do GNOME,
+  portais reais (atalho global, QR pela tela, autostart) e o pacote com `makepkg` em chroot limpo.
+- **Pendente:** 32 strings só em inglês e pt_BR; faltam nos outros 27 catálogos.
+- **Limite conhecido:** trocar a porta local em Preferências não confere uma configuração
+  personalizada já salva; se ela escuta em outra porta, a conexão falha por tempo esgotado.
+- **Limite conhecido:** com texto 1,5× em 360 px, o aviso no topo do editor do motor perde a última
+  palavra (o `AdwBanner` mostra no máximo três linhas).
+
 ### Conexão só com servidor que responde (2026-12-22)
 - Em todos os modos, "Conectado" e o proxy do sistema só vêm depois que um servidor TLS público
   responde através do servidor escolhido (até 15 s). A sonda usa inbounds locais próprios
@@ -317,7 +347,6 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
   num portal de verdade.
 - **Limite conhecido:** um link aberto pelo método D-Bus `Open` ainda passa pelo `GFile`, que
   acrescenta "/". O `.desktop` abre pela linha de comando e não é afetado.
-- **Pendente:** 4 strings novas só em inglês e pt_BR; faltam nos outros 27 catálogos.
 
 ### Xray 26.12.22 e proxy preso (2026-12-22)
 - O Xray 26.12.22 recusa `settings.vnext`/`settings.servers` nos outbounds VLESS, VMess, Trojan,
