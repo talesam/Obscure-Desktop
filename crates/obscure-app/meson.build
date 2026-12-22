@@ -20,19 +20,17 @@ config_rs = configure_file(
   configuration: global_conf,
 )
 
-cargo_options = [
+cargo_common_options = [
   '--manifest-path', meson.project_source_root() / 'Cargo.toml',
   '--target-dir', meson.project_build_root() / 'target',
-  '--package', 'obscure-app',
-  '--package', 'obscure-helper',
 ]
-if rust_target == 'release'
-  cargo_options += ['--release']
+if get_option('offline')
+  cargo_common_options += ['--locked', '--offline']
 endif
 
-
-if get_option('offline')
-  cargo_options += ['--offline']
+cargo_build_options = ['--package', 'obscure-app', '--package', 'obscure-helper']
+if rust_target == 'release'
+  cargo_build_options += ['--release']
 endif
 
 cargo_env = environment()
@@ -53,7 +51,8 @@ cargo_build = custom_target(
     meson.project_build_root() / 'target' / rust_target / 'obscure',
     '@OUTPUT@',
     cargo,
-    cargo_options,
+    cargo_common_options,
+    cargo_build_options,
   ],
 )
 
@@ -62,8 +61,7 @@ cargo_build = custom_target(
 test(
   'cargo-test',
   cargo,
-  args: ['test', '--workspace', '--manifest-path', meson.project_source_root() / 'Cargo.toml',
-         '--target-dir', meson.project_build_root() / 'target'],
+  args: ['test', '--workspace', cargo_common_options],
   env: cargo_env,
   timeout: 1200,
 )

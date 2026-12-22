@@ -44,7 +44,7 @@ prepare() {
 build() {
     cd "${srcdir}/${_repo}"
     export CARGO_HOME="${srcdir}/cargo-home"
-    arch-meson . build -Dprofile=default
+    arch-meson . build -Dprofile=default -Doffline=true
     meson compile -C build
 }
 
