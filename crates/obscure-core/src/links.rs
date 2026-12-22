@@ -251,6 +251,10 @@ impl Server {
     /// Checks invariants the parsers guarantee but a hand-edited
     /// `profiles.json` may break: credentials matching the protocol and a
     /// well-formed XHTTP `extra`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MalformedLink`] naming the broken invariant.
     pub fn validate(&self) -> Result<()> {
         let consistent = matches!(
             (self.protocol, &self.auth),
@@ -337,6 +341,10 @@ pub fn parse_many(text: &str) -> (Vec<Server>, Vec<(String, Error)>) {
 }
 
 /// Parses one share link.
+///
+/// # Errors
+///
+/// [`Error::UnsupportedScheme`] or [`Error::MalformedLink`].
 pub fn parse_link(link: &str) -> Result<Server> {
     let link = link.trim();
     let (scheme, _) = link
@@ -1089,6 +1097,10 @@ fn parse_socks(link: &str) -> Result<Server> {
 
 /// Produces a share link for the server, or an error when the server is
 /// inconsistent (see [`Server::validate`]).
+///
+/// # Errors
+///
+/// [`Error::MalformedLink`] when the credentials belong to another protocol.
 pub fn try_to_link(server: &Server) -> Result<String> {
     server.validate()?;
     Ok(match (&server.protocol, &server.auth) {

@@ -136,6 +136,7 @@ impl Supervisor {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // SAFETY: plain libc call; the pid was verified in the loop above.
         unsafe {
             libc_kill(pid, 9);
         }
@@ -153,6 +154,10 @@ impl Supervisor {
     }
 
     /// Runs `xray run -test -c <config>` and returns Xray's output on failure.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CoreNotInstalled`], or [`Error::ConfigRejected`] with the output.
     pub async fn test_config(&self, config: &Path) -> Result<()> {
         if !self.xray.is_file() {
             return Err(Error::CoreNotInstalled);
@@ -174,6 +179,11 @@ impl Supervisor {
     }
 
     /// Validates, spawns and waits until the local port accepts connections.
+    ///
+    /// # Errors
+    ///
+    /// As [`Supervisor::test_config`]; [`Error::CoreExited`] when the process ends
+    /// early and [`Error::StartTimeout`] when it never listens.
     pub async fn start(&self, config: &Path, local_port: u16) -> Result<RunningCore> {
         self.test_config(config).await?;
         self.stop_orphan().await;
@@ -316,6 +326,10 @@ fn describe_status(status: std::process::ExitStatus) -> String {
 }
 
 /// Writes `config` to `path` (0600) atomically.
+///
+/// # Errors
+///
+/// As [`crate::paths::write_private`].
 pub fn write_config(path: &Path, config: &serde_json::Value) -> Result<()> {
     crate::paths::write_private(path, &serde_json::to_vec_pretty(config)?)
 }

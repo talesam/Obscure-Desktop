@@ -11,12 +11,12 @@ use obscure_core::sysproxy::SysProxy;
 fn set_gnome(port: u16) {
     for s in ["http", "https", "socks"] {
         let g = gio::Settings::new(&format!("org.gnome.system.proxy.{s}"));
-        g.set_string("host", "127.0.0.1").unwrap();
-        g.set_int("port", i32::from(port)).unwrap();
+        g.set_string("host", "127.0.0.1").expect("writable key");
+        g.set_int("port", i32::from(port)).expect("writable key");
     }
     gio::Settings::new("org.gnome.system.proxy")
         .set_string("mode", "manual")
-        .unwrap();
+        .expect("writable key");
 }
 
 #[tokio::test]

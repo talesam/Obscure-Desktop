@@ -2,7 +2,7 @@
 //! the parser understands. The values are well-formed enough for
 //! `xray run -test` (real key lengths, hex short ids…).
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses a part of it")]
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};

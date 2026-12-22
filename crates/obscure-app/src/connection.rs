@@ -940,7 +940,7 @@ impl ConnectionManager {
         self.set_status_text(gettext("Connecting…"));
 
         let params = SessionParams {
-            server: entry.server.clone(),
+            server: entry.server,
             local_port,
             route_preset: preset,
             listed_domains: listed,

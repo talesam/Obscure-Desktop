@@ -168,7 +168,7 @@ impl PreferencesDialog {
         settings
             .bind("global-shortcut", &*imp.shortcut_row, "active")
             .build();
-        *imp.rules.borrow_mut() = profiles.custom_rules.clone();
+        *imp.rules.borrow_mut() = profiles.custom_rules;
         dialog.rebuild_rules();
         dialog
     }

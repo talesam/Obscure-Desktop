@@ -38,7 +38,7 @@ fn main() -> glib::ExitCode {
 
     let (resources, uninstalled) = load_resources();
 
-    // Safe: called on the main thread before any other thread is spawned.
+    // SAFETY: called on the main thread before any other thread is spawned.
     unsafe { setlocale(LocaleCategory::LcAll, "") };
     // When running from the build tree, use the .mo files compiled by meson.
     let localedir = if uninstalled {
@@ -87,7 +87,7 @@ fn load_resources() -> (gio::Resource, bool) {
                 build_datadir
             );
             if std::env::var_os("GSETTINGS_SCHEMA_DIR").is_none() {
-                // Safe: called from the main thread before any other thread exists.
+                // SAFETY: called from the main thread before any other thread exists.
                 unsafe { std::env::set_var("GSETTINGS_SCHEMA_DIR", build_datadir) };
             }
             return (

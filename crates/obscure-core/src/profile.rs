@@ -221,6 +221,11 @@ impl Default for Profiles {
 
 impl Profiles {
     /// Loads from `path`; a missing file yields the default (empty) profile.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the file cannot be read, [`Error::Json`] when it is not a
+    /// profiles file.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -265,6 +270,10 @@ impl Profiles {
 
     /// Atomically writes to `path` (unique temp file + rename, mode 0600:
     /// the file holds credentials and subscription tokens).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::paths::write_private`].
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_vec_pretty(self)?;
         crate::paths::write_private(path, &json)
@@ -688,7 +697,7 @@ mod tests {
         p.add_servers([sample(1), sample(2)]);
         let good = p.servers[0].id.clone();
         let bad = p.servers[1].id.clone();
-        p.selected = Some(bad.clone());
+        p.selected = Some(bad);
         p.save(&path).unwrap();
         // Hand edits: the second server gets Shadowsocks credentials, and an
         // entry with an unknown transport is appended.

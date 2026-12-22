@@ -1,13 +1,9 @@
-//! Latency tests: a quick TCP handshake to the server, and a real request
-//! through a temporary Xray instance.
+//! Latency test: a TCP handshake with the server.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::config::{ConfigOptions, build};
 use crate::error::{Error, Result};
 use crate::links::Server;
-use crate::supervisor::{Supervisor, write_config};
 
 /// Colour buckets used by the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,18 +22,26 @@ pub fn classify(ms: u32) -> LatencyClass {
 }
 
 /// Time to complete a TCP handshake with `host:port`, in milliseconds.
+///
+/// # Errors
+///
+/// [`Error::Latency`] when the connection fails or `timeout` passes.
 pub async fn tcp_ping(host: &str, port: u16, timeout: Duration) -> Result<u32> {
     let start = Instant::now();
     let addr = format!("{host}:{port}");
     let connect = tokio::net::TcpStream::connect(&addr);
     match tokio::time::timeout(timeout, connect).await {
-        Ok(Ok(_stream)) => Ok(start.elapsed().as_millis().min(u32::MAX as u128) as u32),
+        Ok(Ok(_stream)) => Ok(u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)),
         Ok(Err(e)) => Err(Error::Latency(format!("{addr}: {e}"))),
         Err(_) => Err(Error::Latency(format!("{addr}: timed out"))),
     }
 }
 
 /// Picks a free TCP port on localhost.
+///
+/// # Errors
+///
+/// [`Error::Latency`] when no local port can be bound.
 pub async fn free_port() -> Result<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -49,56 +53,6 @@ pub async fn free_port() -> Result<u16> {
     Ok(port)
 }
 
-/// Starts a temporary Xray for `server` on a random port and measures a
-/// `HEAD` request to `url` through it. Returns the round trip in ms.
-pub async fn url_test(
-    supervisor: &Supervisor,
-    server: &Server,
-    scratch_dir: &Path,
-    url: &str,
-    timeout: Duration,
-) -> Result<u32> {
-    crate::init_crypto();
-    let port = free_port().await?;
-    let mut opts = ConfigOptions::new(server);
-    opts.local_port = port;
-    opts.log_level = "error";
-    let cfg = build(&opts);
-    let cfg_path = scratch_dir.join(format!("latency-{port}.json"));
-    write_config(&cfg_path, &cfg)?;
-
-    // The config holds the server's credentials: remove it on every path,
-    // including a core that fails to start (common for a dead server).
-    let started = supervisor.start(&cfg_path, port).await;
-    let result = match started {
-        Ok(core) => {
-            let r = measure(port, url, timeout).await;
-            core.stop().await;
-            r
-        }
-        Err(e) => Err(e),
-    };
-    let _ = std::fs::remove_file(&cfg_path);
-    result
-}
-
-async fn measure(port: u16, url: &str, timeout: Duration) -> Result<u32> {
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(Error::Http)?)
-        .timeout(timeout)
-        .build()?;
-    let start = Instant::now();
-    let resp = client.head(url).send().await?;
-    if resp.status().is_success() || resp.status().is_redirection() {
-        Ok(start.elapsed().as_millis().min(u32::MAX as u128) as u32)
-    } else {
-        Err(Error::Latency(format!(
-            "unexpected status {}",
-            resp.status()
-        )))
-    }
-}
-
 /// Runs `tcp_ping` for many servers with bounded concurrency. Results are
 /// returned in input order.
 pub async fn tcp_ping_all(
@@ -106,24 +60,12 @@ pub async fn tcp_ping_all(
     concurrency: usize,
     timeout: Duration,
 ) -> Vec<Result<u32>> {
-    let targets: Vec<(String, u16)> = servers
-        .iter()
-        .map(|s| (s.address.clone(), s.port))
-        .collect();
-    tcp_ping_targets(targets, concurrency, timeout).await
-}
-
-/// Same as [`tcp_ping_all`] for plain `(host, port)` pairs.
-pub async fn tcp_ping_targets(
-    targets: Vec<(String, u16)>,
-    concurrency: usize,
-    timeout: Duration,
-) -> Vec<Result<u32>> {
     use futures_util::StreamExt;
     use futures_util::future::BoxFuture;
-    let futures: Vec<BoxFuture<'static, Result<u32>>> = targets
-        .into_iter()
-        .map(|(host, port)| {
+    let futures: Vec<BoxFuture<'static, Result<u32>>> = servers
+        .iter()
+        .map(|server| {
+            let (host, port) = (server.address.clone(), server.port);
             Box::pin(async move { tcp_ping(&host, port, timeout).await }) as BoxFuture<'static, _>
         })
         .collect();

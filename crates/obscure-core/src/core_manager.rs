@@ -30,7 +30,6 @@ const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
 const CORE_STAMP: &str = "core-checked";
 /// The core release list is consulted at most once per this interval.
 pub const CORE_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
-/// Geo files are refreshed at most once per this interval.
 /// Connection setup limit for every request: networks that silently drop
 /// GitHub traffic must not leave "Connecting…" hanging forever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,6 +39,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Total limit for small requests (release list, checksums).
 const API_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Geo files are refreshed at most once per this interval.
 pub const GEO_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 /// Progress of a download/installation, for the UI.
@@ -69,7 +69,6 @@ pub struct Release {
 #[derive(Debug, Deserialize)]
 struct ApiRelease {
     tag_name: String,
-    prerelease: bool,
     assets: Vec<ApiAsset>,
 }
 
@@ -180,6 +179,10 @@ pub fn supports_tun_routing(tag: &str) -> bool {
 }
 
 /// Name of the Xray asset for the running machine.
+///
+/// # Errors
+///
+/// [`Error::NoAssetForArch`] on a machine Xray publishes no build for.
 pub fn asset_name() -> Result<&'static str> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("Xray-linux-64.zip"),
@@ -199,6 +202,9 @@ pub struct CoreManager {
 }
 
 impl CoreManager {
+    /// # Panics
+    ///
+    /// If the TLS backend cannot be initialized.
     pub fn new(dir: PathBuf, user_agent: &str) -> Self {
         crate::init_crypto();
         let client = reqwest::Client::builder()
@@ -253,30 +259,27 @@ impl CoreManager {
             .filter(|s| !s.is_empty())
     }
 
-    /// Resolves the latest release (stable by default; `prerelease` allows
-    /// pre-releases too).
-    pub async fn latest_release(&self, prerelease: bool) -> Result<Release> {
+    /// Resolves the newest release, pre-releases included.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Http`] when the release list cannot be read, [`Error::NoAssetForArch`]
+    /// when no release carries a build for this machine.
+    pub async fn latest_release(&self) -> Result<Release> {
         let asset = asset_name()?;
-        let url = if prerelease {
-            format!("{}?per_page=10", self.releases_api)
-        } else {
-            format!("{}/latest", self.releases_api)
-        };
-        let resp = self
+        let url = format!("{}?per_page=10", self.releases_api);
+        let releases: Vec<ApiRelease> = self
             .client
             .get(&url)
             .timeout(self.api_timeout)
             .send()
             .await?
-            .error_for_status()?;
-        let releases: Vec<ApiRelease> = if prerelease {
-            resp.json().await?
-        } else {
-            vec![resp.json().await?]
-        };
+            .error_for_status()?
+            .json()
+            .await?;
         let release = releases
             .into_iter()
-            .find(|r| (prerelease || !r.prerelease) && r.assets.iter().any(|a| a.name == asset))
+            .find(|r| r.assets.iter().any(|a| a.name == asset))
             .ok_or_else(|| Error::NoAssetForArch(asset.to_owned()))?;
         let find = |name: &str| {
             release
@@ -305,6 +308,11 @@ impl CoreManager {
     /// and then every file is extracted and synced to disk before any of
     /// them replaces the installed one; `VERSION` is written last,
     /// atomically. Temporary files are removed on every failure path.
+    ///
+    /// # Errors
+    ///
+    /// On a failed download, a missing or different digest, a broken archive or a
+    /// failed write. The previous installation stays in place.
     pub async fn install(
         &self,
         release: &Release,
@@ -411,6 +419,11 @@ impl CoreManager {
     /// upgrades it to the newest release. Xray publishes its regular
     /// releases as pre-releases and only rarely promotes a stable tag, so
     /// "newest" includes pre-releases. Returns the version in use.
+    ///
+    /// # Errors
+    ///
+    /// As [`CoreManager::latest_release`] and [`CoreManager::install`], but only when
+    /// no core is installed.
     pub async fn ensure_latest(&self, progress: impl FnMut(Progress)) -> Result<String> {
         let mut progress = progress;
         let installed = if self.is_installed() {
@@ -424,39 +437,35 @@ impl CoreManager {
             return Ok(v.clone());
         }
         progress(Progress::Resolving);
-        let release = match self.latest_release(true).await {
-            Ok(r) => r,
+        let release = match (self.latest_release().await, &installed) {
+            (Ok(r), _) => r,
             // Offline with a working core: keep using it.
-            Err(e) if installed.is_some() => {
-                tracing::warn!(
-                    "core update check failed, keeping {}: {e}",
-                    installed.as_deref().unwrap_or("?")
-                );
-                return Ok(installed.unwrap());
+            (Err(e), Some(version)) => {
+                tracing::warn!("core update check failed, keeping {version}: {e}");
+                return Ok(version.clone());
             }
-            Err(e) => return Err(e),
+            (Err(e), None) => return Err(e),
         };
         if !is_upgrade(&release.version, installed.as_deref()) {
             self.touch_core_stamp();
             return Ok(installed.unwrap_or(release.version));
         }
-        match self.install(&release, progress).await {
-            Ok(()) => {
+        match (self.install(&release, progress).await, installed) {
+            (Ok(()), _) => {
                 self.touch_core_stamp();
                 Ok(release.version)
             }
             // A failed upgrade must not block connecting with a working core;
             // the stamp postpones the next attempt by a day.
-            Err(e) if installed.is_some() => {
+            (Err(e), Some(version)) => {
                 tracing::warn!(
-                    "core upgrade to {} failed, keeping {}: {e}",
-                    release.version,
-                    installed.as_deref().unwrap_or("?")
+                    "core upgrade to {} failed, keeping {version}: {e}",
+                    release.version
                 );
                 self.touch_core_stamp();
-                Ok(installed.unwrap())
+                Ok(version)
             }
-            Err(e) => Err(e),
+            (Err(e), None) => Err(e),
         }
     }
 
@@ -464,6 +473,11 @@ impl CoreManager {
     /// newest release (pre-releases included, since the feature is not in a
     /// stable release yet) when the installed one is too old. Returns the
     /// version in use and whether the binary was replaced.
+    ///
+    /// # Errors
+    ///
+    /// As [`CoreManager::latest_release`] and [`CoreManager::install`];
+    /// [`Error::Tun`] when the newest release is still too old.
     pub async fn ensure_tun_capable(
         &self,
         progress: impl FnMut(Progress),
@@ -476,7 +490,7 @@ impl CoreManager {
         }
         let mut progress = progress;
         progress(Progress::Resolving);
-        let release = self.latest_release(true).await?;
+        let release = self.latest_release().await?;
         if !supports_tun_routing(&release.version) {
             return Err(Error::Tun(format!(
                 "newest core {} does not support tunnel routing yet",
@@ -485,25 +499,6 @@ impl CoreManager {
         }
         self.install(&release, progress).await?;
         Ok((release.version, true))
-    }
-
-    /// Convenience: resolve + install the latest release if nothing is
-    /// installed yet. Returns the installed version.
-    pub async fn ensure_installed(
-        &self,
-        prerelease: bool,
-        progress: impl FnMut(Progress),
-    ) -> Result<String> {
-        if self.is_installed()
-            && let Some(v) = self.installed_version()
-        {
-            return Ok(v);
-        }
-        let mut progress = progress;
-        progress(Progress::Resolving);
-        let release = self.latest_release(prerelease).await?;
-        self.install(&release, progress).await?;
-        Ok(release.version)
     }
 }
 
@@ -521,6 +516,10 @@ impl CoreManager {
     /// releases, verifying each against its `.sha256sum`. Files are swapped
     /// in atomically; on any failure the previous files stay in place and
     /// the next attempt is postponed by [`GEO_RETRY_INTERVAL`].
+    ///
+    /// # Errors
+    ///
+    /// On a failed download, a malformed or different digest or a failed write.
     pub async fn update_geo(&self) -> Result<()> {
         let result = self.update_geo_from(&self.geo_base).await;
         let retry = self.dir.join(GEO_RETRY_STAMP);

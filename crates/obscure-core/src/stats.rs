@@ -62,6 +62,10 @@ pub struct StatsClient {
 
 impl StatsClient {
     /// Connects lazily; the first query establishes the connection.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stats`] when the address is not valid.
     pub fn new(port: u16) -> Result<Self> {
         let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
             .map_err(|e| Error::Stats(e.to_string()))?
@@ -74,6 +78,10 @@ impl StatsClient {
     }
 
     /// Runs `QueryStats` with the given pattern (empty = everything).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stats`] when the core does not answer within the timeout.
     pub async fn query(&mut self, pattern: &str) -> Result<Vec<Stat>> {
         self.grpc
             .ready()
@@ -94,6 +102,10 @@ impl StatsClient {
     }
 
     /// Cumulative traffic of the `proxy` outbound.
+    ///
+    /// # Errors
+    ///
+    /// As [`StatsClient::query`].
     pub async fn proxy_traffic(&mut self) -> Result<Traffic> {
         let stats = self.query("outbound>>>proxy>>>traffic>>>").await?;
         Ok(traffic_from_stats(&stats))

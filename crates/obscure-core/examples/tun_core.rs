@@ -23,7 +23,7 @@ async fn main() {
     let out = std::process::Command::new(dir.join("xray"))
         .arg("version")
         .output()
-        .unwrap();
+        .expect("run xray version");
     println!(
         "{}",
         String::from_utf8_lossy(&out.stdout)

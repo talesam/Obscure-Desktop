@@ -14,9 +14,9 @@ impl FakeDesktop {
     /// 127.0.0.1. Returns `None` if `gnome` is requested but the schema is
     /// missing on this machine.
     pub fn new(gnome: bool) -> Option<Self> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("temporary directory");
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&bin).expect("bin directory");
         let log = dir.path().join("kwrite.log");
         let script = bin.join("kwriteconfig6");
         std::fs::write(
@@ -26,8 +26,9 @@ impl FakeDesktop {
                 log.display()
             ),
         )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        .expect("fake kwriteconfig6");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable bit");
 
         let has_schema = std::path::Path::new("/usr/share/glib-2.0/schemas/gschemas.compiled")
             .exists()
@@ -59,13 +60,13 @@ impl FakeDesktop {
         self.dir.path().join("data/obscure/state.json")
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "each test binary uses a part of it")]
     pub fn kwrite_calls(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("kwrite.log")).unwrap_or_default()
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "each test binary uses a part of it")]
 pub fn gnome_mode() -> String {
     use gio::prelude::*;
     gio::Settings::new("org.gnome.system.proxy")

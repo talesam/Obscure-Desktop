@@ -126,12 +126,13 @@ mod imp {
 
         #[template_callback]
         fn on_server_activated(&self, row: &gtk::ListBoxRow, _list: &gtk::ListBox) {
-            let Some(row) = row.downcast_ref::<adw::ActionRow>() else {
-                return;
-            };
-            if let Some(id) = unsafe { row.data::<String>("server-id") } {
-                let id = unsafe { id.as_ref() }.clone();
-                self.obj().manager().select_server(&id);
+            let manager = self.obj().manager().clone();
+            let server = u32::try_from(row.index())
+                .ok()
+                .and_then(|i| manager.servers().item(i))
+                .and_downcast::<ServerObject>();
+            if let Some(server) = server {
+                manager.select_server(&server.id());
             }
         }
     }
@@ -650,8 +651,6 @@ impl ObscureWindow {
             .subtitle(server.subtitle())
             .activatable(true)
             .build();
-        // Stash the id on the row for `on_server_activated`.
-        unsafe { row.set_data("server-id", server.id()) };
 
         let flag = gtk::Label::builder()
             .valign(gtk::Align::Center)

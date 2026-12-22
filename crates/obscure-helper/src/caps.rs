@@ -39,7 +39,7 @@ pub fn decode(raw: &[u8]) -> Option<(Vec<u32>, bool)> {
     if raw.len() < 20 {
         return None;
     }
-    let word = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+    let word = |i: usize| u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
     let magic = word(0);
     if magic & VFS_CAP_REVISION_MASK < VFS_CAP_REVISION_2 {
         return None;

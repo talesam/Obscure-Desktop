@@ -34,6 +34,10 @@ pub type HttpClient = reqwest::Client;
 
 /// HTTP client with Obscure's User-Agent, a sane timeout and a strict
 /// redirect policy (see [`check_redirect`]).
+///
+/// # Panics
+///
+/// If the TLS backend cannot be initialized.
 pub fn http_client(user_agent: &str) -> HttpClient {
     init_crypto();
     reqwest::Client::builder()
@@ -62,6 +66,10 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 /// `seen` is the number of URLs requested so far (the first one included).
 /// Refuses chains longer than [`MAX_REDIRECTS`] hops, non-HTTP targets and
 /// HTTPS → HTTP downgrades, which would send subscription tokens in clear.
+///
+/// # Errors
+///
+/// The reason of the refusal, for the log.
 pub fn check_redirect(
     from: Option<&url::Url>,
     to: &url::Url,

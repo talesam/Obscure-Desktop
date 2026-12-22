@@ -100,6 +100,10 @@ pub fn has_default_route_in(iface: &str, table: &str) -> bool {
 /// Waits until the tunnel is really usable: the default route points at
 /// `iface` and a TCP handshake with `probe` succeeds through it. Returns
 /// `Err(StartTimeout)` if that does not happen within `timeout`.
+///
+/// # Errors
+///
+/// [`Error::StartTimeout`], saying whether the route or the traffic is missing.
 pub async fn wait_until_routed(
     iface: &str,
     probe: (&str, u16),
@@ -146,6 +150,11 @@ pub fn grant_command(helper: &Path, xray: &Path) -> Command {
 }
 
 /// Runs the grant command asynchronously and re-checks the capabilities.
+///
+/// # Errors
+///
+/// [`Error::TunDismissed`] when the user closes the prompt; [`Error::Tun`] on a
+/// `nosuid` filesystem or when the helper fails.
 pub async fn grant(helper: &Path, xray: &Path) -> Result<CapStatus> {
     if is_nosuid(xray) {
         return Err(Error::Tun(format!(

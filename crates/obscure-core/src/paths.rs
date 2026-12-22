@@ -132,14 +132,14 @@ pub fn runtime_config_file() -> PathBuf {
     cache_dir().join("config.json")
 }
 
-pub fn log_dir() -> PathBuf {
-    cache_dir().join("logs")
-}
-
 /// Atomically replaces `path` with `contents`, readable only by the owner
 /// (0600). The data goes to a uniquely named temporary file in the same
 /// directory (so concurrent writers never share one), is flushed to disk,
 /// renamed over `path`, and the directory entry is synced as well.
+///
+/// # Errors
+///
+/// [`Error::Io`]; the previous file is untouched and the temporary one removed.
 pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     static COUNTER: AtomicU64 = AtomicU64::new(0);

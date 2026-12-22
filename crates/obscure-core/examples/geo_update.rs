@@ -12,7 +12,7 @@ async fn main() {
     for f in ["geoip.dat", "geosite.dat"] {
         println!(
             "{f}: {} bytes",
-            std::fs::metadata(dir.join(f)).unwrap().len()
+            std::fs::metadata(dir.join(f)).expect("updated file").len()
         );
     }
 }

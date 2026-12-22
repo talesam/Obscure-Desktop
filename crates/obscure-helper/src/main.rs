@@ -47,8 +47,8 @@ fn run(result: Result<(), String>) -> ExitCode {
 }
 
 /// Grants the capabilities to the Xray binary of user `owner` after
-/// validating it. Returns the resulting `getcap`-style line.
-pub fn grant_tun(path: &Path, owner: u32) -> Result<(), String> {
+/// validating it.
+fn grant_tun(path: &Path, owner: u32) -> Result<(), String> {
     let file = validate::open_xray_binary(path, Some(owner))?;
     caps::set(&file, caps::TUN_CAPS)
 }
@@ -59,7 +59,7 @@ fn check_tun(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn describe_caps(path: &Path) -> Result<String, String> {
+fn describe_caps(path: &Path) -> Result<String, String> {
     let file = validate::open_xray_binary(path, None)?;
     let caps = caps::describe(&caps::get(&file)?);
     Ok(if caps.is_empty() {

@@ -54,11 +54,17 @@ pub struct GeoIpDb {
 }
 
 impl GeoIpDb {
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the file cannot be read, otherwise as [`GeoIpDb::from_bytes`].
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
         Self::from_bytes(&bytes)
     }
 
+    /// # Errors
+    ///
+    /// When the bytes are not a protobuf `GeoIPList`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let list =
             GeoIpList::decode(bytes).map_err(|e| Error::Subscription(format!("geoip.dat: {e}")))?;

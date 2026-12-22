@@ -75,6 +75,9 @@ pub struct State {
 }
 
 impl State {
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the file cannot be read, [`Error::Json`] when it is damaged.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(b) => Ok(serde_json::from_slice(&b)?),
@@ -87,6 +90,10 @@ impl State {
     /// system proxy forever: it is moved aside to
     /// `state.json.corrupt-<unix time>` (kept for inspection) and an empty
     /// state is returned. Read errors other than "not found" still fail.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the file cannot be read, moved aside or replaced.
     pub fn load_or_quarantine(path: &Path) -> Result<Self> {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -123,6 +130,9 @@ impl State {
         }
     }
 
+    /// # Errors
+    ///
+    /// As [`crate::paths::write_private`].
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::paths::write_private(path, &serde_json::to_vec_pretty(self)?)
     }
@@ -163,6 +173,11 @@ impl SysProxy {
     /// Writes both GNOME and KDE settings when available. Idempotent: if a
     /// backup already exists it is kept, so re-applying never overwrites the
     /// user's real settings with ours.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SysProxy`] when no supported desktop is found or none could be
+    /// written; [`Error::Io`] when the backup cannot be saved.
     pub async fn apply(&self, port: u16) -> Result<()> {
         let mut state = State::load_or_quarantine(&self.state_file)?;
         let mut backup = state.proxy_backup.take().unwrap_or_default();
@@ -215,6 +230,10 @@ impl SysProxy {
     }
 
     /// Restores whatever `apply` changed and marks the state clean.
+    ///
+    /// # Errors
+    ///
+    /// When a desktop refuses its old settings; the backup is kept for a retry.
     pub async fn restore(&self) -> Result<()> {
         let mut state = State::load_or_quarantine(&self.state_file)?;
         let Some(backup) = state.proxy_backup.take() else {
@@ -242,6 +261,10 @@ impl SysProxy {
     /// Returns `true` if something was turned off.
     ///
     /// Call it only while no core of ours is running.
+    ///
+    /// # Errors
+    ///
+    /// When a desktop still points at us and refuses the change.
     pub async fn release_stray(&self, port: u16) -> Result<bool> {
         if tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await

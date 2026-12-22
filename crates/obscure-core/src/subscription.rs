@@ -74,6 +74,11 @@ pub struct Fetched {
 
 /// Decodes the subscription body: whole-body base64 (any alphabet, with or
 /// without padding) or plain text.
+///
+/// # Errors
+///
+/// [`Error::ClashYaml`] for a Clash file, [`Error::Subscription`] for anything
+/// else that holds no links.
 pub fn decode_body(body: &str) -> Result<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -162,6 +167,11 @@ fn acceptable_new_url(original: &Url, candidate: &str) -> Option<Url> {
 /// Fetches and decodes a subscription. With a client from
 /// [`crate::http_client`], `new_url` is only reported when every redirect
 /// was permanent (301/308); temporary ones never replace the stored URL.
+///
+/// # Errors
+///
+/// [`Error::Http`] on a failed or refused request; [`Error::Subscription`] or
+/// [`Error::ClashYaml`] when the body is too large or holds no server.
 pub async fn fetch(client: &reqwest::Client, url: &str) -> Result<Fetched> {
     let trail = Cell::new(RedirectTrail {
         hops: 0,
@@ -300,7 +310,7 @@ mod tests {
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
             sock.write_all(response.as_bytes()).await.unwrap();
-            sock.shutdown().await.ok();
+            let _ = sock.shutdown().await;
         });
         port
     }
@@ -347,7 +357,7 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let _ = sock.read(&mut buf).await;
                 sock.write_all(response.as_bytes()).await.unwrap();
-                sock.shutdown().await.ok();
+                let _ = sock.shutdown().await;
             }
         });
         port
