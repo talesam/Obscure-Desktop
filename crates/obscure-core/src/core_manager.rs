@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
-use crate::supervisor::{Supervisor, write_config};
+use crate::supervisor::Supervisor;
 
 const RELEASES_API: &str = "https://api.github.com/repos/XTLS/Xray-core/releases";
 const GEO_BASE: &str = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download";
@@ -42,6 +42,9 @@ const NEXT_DIR: &str = "next";
 /// Version of the last core that refused a configuration the installed one
 /// accepts.
 const REFUSED_FILE: &str = "refused";
+/// Longest test of a new core: reading it and the geo files from a cold, slow
+/// disk takes seconds, and a core that hangs must not block connecting.
+const TEST_LIMIT: Duration = Duration::from_secs(20);
 /// The core release list is consulted at most once per this interval.
 pub const CORE_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// Connection setup limit for every request: networks that silently drop
@@ -222,6 +225,7 @@ pub struct CoreManager {
     releases_api: String,
     geo_base: String,
     api_timeout: Duration,
+    test_limit: Duration,
 }
 
 impl CoreManager {
@@ -242,6 +246,7 @@ impl CoreManager {
             releases_api: RELEASES_API.to_owned(),
             geo_base: GEO_BASE.to_owned(),
             api_timeout: API_TIMEOUT,
+            test_limit: TEST_LIMIT,
         }
     }
 
@@ -593,7 +598,9 @@ impl CoreManager {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] on a failed write; a core that works stays installed.
+    /// [`Error::Io`] on a failed write, [`Error::CoreExited`] or
+    /// [`Error::StartTimeout`] when the test itself did not finish. A core that
+    /// works stays installed, and an untested one keeps waiting.
     pub async fn adopt_upgrade(&self, config: &Path) -> Result<Option<Adoption>> {
         if !self.next_dir().join("VERSION").is_file() {
             return Ok(None);
@@ -602,6 +609,10 @@ impl CoreManager {
             return Ok(None);
         };
         self.adopt_staged(config).await
+    }
+
+    fn core_at(&self, xray: PathBuf) -> Supervisor {
+        Supervisor::new(xray, self.dir.clone())
     }
 
     /// [`CoreManager::adopt_upgrade`] for a caller that holds the lock.
@@ -617,16 +628,22 @@ impl CoreManager {
                 self.drop_staged();
                 return Ok(None);
             }
-            if let Err(e) = self.accepts(&staged_xray, config).await {
-                if self.accepts(&self.xray_path(), config).await.is_err() {
-                    return Ok(None);
+            let test = self.core_at(staged_xray.clone());
+            let tested = tokio::time::timeout(self.test_limit, test.test_config(config))
+                .await
+                .unwrap_or_else(|_| Err(Error::StartTimeout(format!("test of {version}"))));
+            match tested {
+                Ok(()) => {}
+                Err(Error::ConfigRejected(output)) => {
+                    let installed = self.core_at(self.xray_path());
+                    if installed.test_config(config).await.is_err() {
+                        return Ok(None);
+                    }
+                    crate::paths::write_private(&self.dir.join(REFUSED_FILE), version.as_bytes())?;
+                    self.drop_staged();
+                    return Ok(Some(Adoption::Refused { version, output }));
                 }
-                crate::paths::write_private(&self.dir.join(REFUSED_FILE), version.as_bytes())?;
-                self.drop_staged();
-                return Ok(Some(Adoption::Refused {
-                    version,
-                    output: e.to_string(),
-                }));
+                Err(e) => return Err(e),
             }
             std::fs::rename(&staged_xray, self.xray_path())
                 .map_err(|e| Error::io(self.xray_path(), e))?;
@@ -635,33 +652,6 @@ impl CoreManager {
         std::fs::rename(next.join("VERSION"), &installed).map_err(|e| Error::io(&installed, e))?;
         sync_dir(&self.dir);
         Ok(Some(Adoption::Adopted(version)))
-    }
-
-    /// Runs `xray` on `config` with `-test`. Some cores open the tunnel device
-    /// even then, which one without capabilities may not do; the rest of the
-    /// configuration is what counts in that case.
-    async fn accepts(&self, xray: &Path, config: &Path) -> Result<()> {
-        let core = Supervisor::new(xray.to_path_buf(), self.dir.clone());
-        let result = core.test_config(config).await;
-        if !matches!(&result, Err(Error::ConfigRejected(out)) if out.contains("operation not permitted"))
-        {
-            return result;
-        }
-        let text = std::fs::read(config).map_err(|e| Error::io(config, e))?;
-        let mut value: serde_json::Value = serde_json::from_slice(&text)?;
-        let Some(inbounds) = value["inbounds"].as_array_mut() else {
-            return result;
-        };
-        let before = inbounds.len();
-        inbounds.retain(|i| i["protocol"] != "tun");
-        if inbounds.len() == before {
-            return result;
-        }
-        let without_tunnel = config.with_file_name("config-without-tunnel.json");
-        write_config(&without_tunnel, &value)?;
-        let result = core.test_config(&without_tunnel).await;
-        let _ = std::fs::remove_file(&without_tunnel);
-        result
     }
 
     /// Makes sure the installed core can do tunnel routing, upgrading it to
@@ -1707,29 +1697,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_tunnel_permission_is_no_refusal() {
-        let no_tun =
-            "grep -q '\"tun\"' \"$c\" && { echo 'tun: operation not permitted'; exit 1; }\n";
-        for (rest, adopted) in [(ACCEPTS, true), (REFUSES, false)] {
-            let (_dir, mgr, config) =
-                upgradable(ACCEPTS, "v26.10.1", &format!("{no_tun}{rest}")).await;
-            std::fs::write(
-                &config,
-                r#"{"inbounds":[{"protocol":"mixed"},{"protocol":"tun"}]}"#,
-            )
-            .unwrap();
+    async fn unfinished_test_blames_no_core() {
+        for (next, hangs) in [("kill -9 $$", false), ("exec sleep 30", true)] {
+            let (_dir, mut mgr, config) = upgradable(ACCEPTS, "v26.10.1", next).await;
+            mgr.test_limit = if hangs {
+                Duration::from_millis(500)
+            } else {
+                TEST_LIMIT
+            };
             mgr.prepare_upgrade().await.unwrap();
-            let outcome = mgr.adopt_upgrade(&config).await.unwrap();
-            assert_eq!(
-                matches!(outcome, Some(Adoption::Adopted(_))),
-                adopted,
-                "{outcome:?}"
+            let outcome = tokio::time::timeout(Duration::from_secs(10), mgr.adopt_upgrade(&config))
+                .await
+                .expect("the test has a limit");
+            assert!(
+                matches!(
+                    outcome,
+                    Err(Error::CoreExited { .. } | Error::StartTimeout(_))
+                ),
+                "{next}: {outcome:?}"
             );
-            assert_eq!(
-                std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
-                2,
-                "the core and the configuration only"
-            );
+            assert_eq!(mgr.staged_version().as_deref(), Some("v26.10.1"), "{next}");
+            assert!(!mgr.dir().join(REFUSED_FILE).exists(), "{next}");
+            assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
         }
     }
 

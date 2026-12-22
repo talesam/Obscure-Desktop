@@ -149,7 +149,7 @@ Obscure-Desktop/
 
 ### 3.3 Gerenciamento do Xray-core
 - Versionamento por data. **Decisão (2026-09-25): usar sempre a release mais nova, pré-releases incluídas.** O Xray publica seu fluxo normal como pré-release e raramente promove uma estável (a "latest" v26.3.27 tinha 6 meses e não fazia rotas do `tun` no Linux). Checagem 1×/dia (`prepare_upgrade`), nova tentativa 1 h após falha. Sem toggle de canal.
-- **Atualização sem risco (decisão de 2026-12-22):** conectar usa na hora o core instalado; a release nova é baixada em segundo plano para `core/next/` e a conexão seguinte a adota (`adopt_upgrade`, por rename) só se ela aceitar a configuração em uso (`run -test`). Recusada, é apagada e a versão fica em `core/refused` para não ser baixada de novo. Se o core instalado também recusa, a culpa é da configuração e a nova continua esperando. No túnel, "operation not permitted" não é recusa: o teste é refeito sem o inbound `tun`. O diretório do core e o binário são 0700.
+- **Atualização sem risco (decisão de 2026-12-22):** conectar usa na hora o core instalado; a release nova é baixada em segundo plano para `core/next/` e a conexão seguinte a adota (`adopt_upgrade`, por rename) só se ela aceitar a configuração em uso (`run -test`). Recusada, é apagada e a versão fica em `core/refused` para não ser baixada de novo. Se o core instalado também recusa, a culpa é da configuração e a nova continua esperando. Só uma saída normal com código diferente de zero é recusa: um sinal, o limite de 20 s ou um erro de E/S deixam a nova esperando e a conexão segue com a instalada. O diretório do core e o binário são 0700.
 - Download de `https://api.github.com/repos/XTLS/Xray-core/releases/latest` → asset `Xray-linux-64.zip` (x86_64) / `Xray-linux-arm64-v8a.zip` (aarch64) + `.dgst`. Verificar SHA-256 antes de extrair.
 - Geo: `Loyalsoldier/v2ray-rules-dat` (`geoip.dat`, `geosite.dat`, releases diárias) via `releases/latest/download/…` + `.sha256sum`. Checagem 1×/dia.
 - Execução: `xray run -c <config>` com `XRAY_LOCATION_ASSET` apontando para o dir de dados. Validação prévia com `xray run -test`. Stdout/stderr lidos em stream para o painel de log.
@@ -459,7 +459,7 @@ verdade. Esperado: diálogo do polkit uma vez, `getcap` mostra `cap_net_admin,ca
 cap_net_bind_service=ep`, interface `obscure0` sobe, rotas 0.0.0.0/0 e ::/0 via túnel, DNS do
 sistema respondido pelo Xray. Também manual: atalho global (o portal mostra diálogo próprio).
 Observação: `xray run -test` com inbound tun tenta criar o dispositivo, então sem caps ele falha
-com "operation not permitted" — o app checa as caps antes e o editor JSON explica isso.
+com "operation not permitted" (só em cores anteriores ao 26.7.11, que não servem ao túnel).
 
 ### Ajustes pedidos em 2026-09-20 (branch `dev-talesam`)
 - **Bandeira do país** do servidor no hero e na lista. Lookup **offline** em `obscure-core/src/geoip.rs`

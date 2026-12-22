@@ -41,7 +41,7 @@ pub enum Error {
     CoreExited { status: String, output: String },
     #[error("port {0} is already in use by another program")]
     PortInUse(u16),
-    #[error("Xray did not start listening on {0} in time")]
+    #[error("Xray did not respond in time: {0}")]
     StartTimeout(String),
     #[error("nothing came back through the server")]
     NoAnswer,

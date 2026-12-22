@@ -157,7 +157,8 @@ impl Supervisor {
     ///
     /// # Errors
     ///
-    /// [`Error::CoreNotInstalled`], or [`Error::ConfigRejected`] with the output.
+    /// [`Error::CoreNotInstalled`], [`Error::ConfigRejected`] with the output, or
+    /// [`Error::CoreExited`] when a signal ended the test.
     pub async fn test_config(&self, config: &Path) -> Result<()> {
         if !self.xray.is_file() {
             return Err(Error::CoreNotInstalled);
@@ -170,12 +171,19 @@ impl Supervisor {
             .await
             .map_err(|e| Error::io(&self.xray, e))?;
         if out.status.success() {
-            Ok(())
-        } else {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-            Err(Error::ConfigRejected(text.trim().to_owned()))
+            return Ok(());
         }
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        let output = text.trim().to_owned();
+        // Killed (out of memory, a crash): no verdict on the configuration.
+        if out.status.code().is_none() {
+            return Err(Error::CoreExited {
+                status: describe_status(out.status),
+                output,
+            });
+        }
+        Err(Error::ConfigRejected(output))
     }
 
     /// Validates, spawns and waits until the local port accepts connections.
