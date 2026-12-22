@@ -130,17 +130,28 @@ mod imp {
             window.present();
         }
 
-        /// `obscure vless://…` or clicking a share link in a browser.
-        fn open(&self, files: &[gio::File], _hint: &str) {
-            let app = self.obj();
-            // Opening a link is an explicit request: show the window even
-            // if this launch also asked to start minimized.
-            self.start_minimized.set(false);
-            app.activate();
-            let text: Vec<String> = files.iter().map(|f| f.uri().to_string()).collect();
-            if let Some(win) = app.active_window().and_downcast::<ObscureWindow>() {
-                win.import_text(&text.join("\n"));
+        /// `obscure vless://…`, a link clicked in a browser, or a second
+        /// launch, whose arguments arrive here. They are taken as text: a
+        /// `gio::File` rewrites a link and drops its password.
+        fn command_line(&self, command_line: &gio::ApplicationCommandLine) -> glib::ExitCode {
+            let links: Vec<String> = command_line
+                .arguments()
+                .iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if links.is_empty() {
+                self.obj().activate();
+            } else {
+                self.obj().import_links(&links);
             }
+            glib::ExitCode::SUCCESS
+        }
+
+        /// Links sent over D-Bus, which only come as files.
+        fn open(&self, files: &[gio::File], _hint: &str) {
+            let links: Vec<String> = files.iter().map(|f| f.uri().into()).collect();
+            self.obj().import_links(&links);
         }
 
         fn shutdown(&self) {
@@ -187,7 +198,10 @@ impl ObscureApplication {
     pub fn new() -> Self {
         let app: Self = glib::Object::builder()
             .property("application-id", APP_ID)
-            .property("flags", gio::ApplicationFlags::HANDLES_OPEN)
+            .property(
+                "flags",
+                gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::HANDLES_OPEN,
+            )
             .property("resource-base-path", "/io/github/talesam/Obscure")
             .build();
         app.add_main_option(
@@ -199,6 +213,16 @@ impl ObscureApplication {
             None,
         );
         app
+    }
+
+    fn import_links(&self, links: &[String]) {
+        // Opening a link is an explicit request: show the window even if this
+        // launch also asked to start minimized.
+        self.imp().start_minimized.set(false);
+        self.activate();
+        if let Some(win) = self.active_window().and_downcast::<ObscureWindow>() {
+            win.import_text(&links.join("\n"));
+        }
     }
 
     /// Registers the system-wide shortcut when the preference is on, and
