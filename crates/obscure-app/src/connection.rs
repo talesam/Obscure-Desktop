@@ -18,6 +18,7 @@ use obscure_core::links::Server;
 use obscure_core::probe::{TARGETS, local_addresses, wait_for_answer};
 use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
+use obscure_core::subscription::{Fetched, fetch};
 use obscure_core::supervisor::{CoreEvent, RestartPolicy, RunningCore, Supervisor, write_config};
 use obscure_core::sysproxy::SysProxy;
 use obscure_core::tun::{CapStatus, capabilities, grant, wait_until_routed};
@@ -480,10 +481,6 @@ impl ConnectionManager {
 
     // -- subscriptions -------------------------------------------------------
 
-    fn http_client() -> obscure_core::HttpClient {
-        obscure_core::http_client(&obscure_core::user_agent(obscure_core::APP_VERSION))
-    }
-
     /// Fetches `url` and adds it as a subscription. `done` receives the
     /// number of servers or the error.
     pub fn add_subscription_url(
@@ -491,31 +488,14 @@ impl ConnectionManager {
         url: String,
         done: impl FnOnce(Result<usize, Error>) + 'static,
     ) {
-        let task = runtime().spawn(async move {
-            let client = Self::http_client();
-            obscure_core::subscription::fetch(&client, &url)
-                .await
-                .map(|f| (url, f))
-        });
         glib::spawn_future_local(clone!(
             #[weak(rename_to = this)]
             self,
             async move {
-                let result = match task.await {
-                    Ok(Ok((url, fetched))) => {
-                        let count = fetched.servers.len();
-                        this.imp()
-                            .profiles
-                            .borrow_mut()
-                            .add_subscription(&url, &fetched);
-                        this.save_profiles();
-                        this.sync_from_profiles();
-                        Ok(count)
-                    }
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err(Error::Subscription("task cancelled".into())),
-                };
-                done(result);
+                let fetched = fetch_subscription(url.clone()).await;
+                done(this.apply_fetched(fetched, |profiles, fetched| {
+                    profiles.add_subscription(&url, fetched);
+                }));
             }
         ));
     }
@@ -536,36 +516,37 @@ impl ConnectionManager {
             return;
         };
         self.set_subscription_updating(&id, true);
-        let task = runtime().spawn(async move {
-            let client = Self::http_client();
-            obscure_core::subscription::fetch(&client, &url).await
-        });
         glib::spawn_future_local(clone!(
             #[weak(rename_to = this)]
             self,
             async move {
-                let result = match task.await {
-                    Ok(Ok(fetched)) => {
-                        let count = fetched.servers.len();
-                        let used = this.selected_server();
-                        this.imp()
-                            .profiles
-                            .borrow_mut()
-                            .update_subscription(&id, &fetched);
-                        this.save_profiles();
-                        this.sync_from_profiles();
-                        if this.selected_server() != used {
-                            this.reconnect();
-                        }
-                        Ok(count)
-                    }
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err(Error::Subscription("task cancelled".into())),
-                };
+                let fetched = fetch_subscription(url).await;
+                let result = this.apply_fetched(fetched, |profiles, fetched| {
+                    profiles.update_subscription(&id, fetched);
+                });
                 this.set_subscription_updating(&id, false);
                 done(result);
             }
         ));
+    }
+
+    /// Stores a download with `apply` and brings everything that depends on
+    /// the servers up to date. Returns how many it holds.
+    fn apply_fetched(
+        &self,
+        fetched: Result<Fetched, Error>,
+        apply: impl FnOnce(&mut Profiles, &Fetched),
+    ) -> Result<usize, Error> {
+        let fetched = fetched?;
+        let used = self.selected_server();
+        apply(&mut self.imp().profiles.borrow_mut(), &fetched);
+        self.save_profiles();
+        self.sync_from_profiles();
+        self.resolve_countries();
+        if self.selected_server() != used {
+            self.reconnect();
+        }
+        Ok(fetched.servers.len())
     }
 
     /// The selected server, whatever its name.
@@ -1573,6 +1554,20 @@ fn drain_log(core: &mut RunningCore, ui: &async_channel::Sender<UiEvent>) -> Str
         output.push(line);
     }
     output.join("\n")
+}
+
+/// Downloads a subscription. A failed request reads as a problem with the
+/// subscription: [`Error::Http`] is told as one with the engine.
+async fn fetch_subscription(url: String) -> Result<Fetched, Error> {
+    let task = runtime().spawn(async move {
+        let user_agent = obscure_core::user_agent(obscure_core::APP_VERSION);
+        fetch(&obscure_core::http_client(&user_agent), &url).await
+    });
+    match task.await {
+        Ok(Err(Error::Http(e))) if !e.is_timeout() => Err(Error::Subscription(e.to_string())),
+        Ok(result) => result,
+        Err(e) => Err(Error::Subscription(e.to_string())),
+    }
 }
 
 /// Restores the system proxy if a backup exists (no-op otherwise).

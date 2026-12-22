@@ -378,6 +378,78 @@ fn plain_dns_server_refused() {
     });
 }
 
+/// Serves `body` to every request; returns the address of a subscription.
+fn subscription_server(body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/sub", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+async fn add_subscription(m: &ConnectionManager, url: &str) -> Result<usize, Error> {
+    let (tx, rx) = async_channel::bounded(1);
+    m.add_subscription_url(url.to_owned(), move |result| {
+        tx.send_blocking(result).unwrap();
+    });
+    rx.recv().await.unwrap()
+}
+
+#[test]
+fn subscription_servers_get_flags() {
+    in_own_home("subscription_servers_get_flags", async |t| {
+        let m = t.manager(&[]);
+        // One entry of a geoip list: "BR", 127.0.0.0/8.
+        let geoip = b"\x0a\x0e\x0a\x02BR\x12\x08\x0a\x04\x7f\x00\x00\x00\x10\x08";
+        std::fs::write(t.core().join("geoip.dat"), geoip).unwrap();
+        let link = "trojan://pw@127.0.0.1:443#A".to_owned();
+        let url = subscription_server(link);
+        assert_eq!(add_subscription(&m, &url).await.unwrap(), 1);
+        until(5, || !m.selected_flag().is_empty()).await;
+    });
+}
+
+#[test]
+fn failed_subscription_blames_its_address() {
+    in_own_home("failed_subscription_blames_its_address", async |t| {
+        let m = t.manager(&[]);
+        let err = add_subscription(&m, "http://127.0.0.1:1/sub")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Subscription(_)), "{err}");
+    });
+}
+
+#[test]
+fn updating_mark_survives_other_updates() {
+    in_own_home("updating_mark_survives_other_updates", async |t| {
+        let m = t.manager(&[]);
+        let url = subscription_server("trojan://pw@127.0.0.1:443#A".into());
+        add_subscription(&m, &url).await.unwrap();
+        let row = m
+            .subscriptions()
+            .item(0)
+            .and_downcast::<SubscriptionObject>()
+            .unwrap();
+        row.set_updating(true);
+        let other = subscription_server("trojan://pw@127.0.0.1:444#B".into());
+        add_subscription(&m, &other).await.unwrap();
+        let shown = m.subscriptions().item(0).unwrap();
+        assert!(shown.downcast::<SubscriptionObject>().unwrap().updating());
+    });
+}
+
 #[test]
 fn failed_save_told_once() {
     in_own_home("failed_save_told_once", async |t| {
