@@ -299,6 +299,21 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
 
 ## 8. Registro de progresso e pendências
 
+### Xray 26.12.22 e proxy preso (2026-12-22)
+- O Xray 26.12.22 recusa `settings.vnext`/`settings.servers` nos outbounds VLESS, VMess, Trojan,
+  Shadowsocks, SOCKS e HTTP. `config::outbound` gera o formato plano (`address`, `port`… direto em
+  `settings`), aceito também pelo 26.11.9.
+- Proxy do sistema apontando para a nossa porta com o `state.json` limpo não era desfeito quando a
+  conexão falhava. `SysProxy::release_stray` o desliga na abertura e antes de cada conexão no modo
+  proxy do sistema, só se nada escuta na porta. `apply` roda fora da preparação cancelável: um
+  cancelamento no meio dele competia com o `restore`.
+- **Limite conhecido:** `release_stray` só reconhece a porta local atual; uma sobra na porta antiga
+  não é desligada depois que o usuário troca a porta.
+- **Pendente:** o outbound `blackhole` está obsoleto no 26.12.22 (sucessor: `freedom` com
+  `firewall`). Trocar exige garantir a versão mínima do core: um que ignore `firewall` deixaria
+  passar o tráfego bloqueado.
+- **Pendente:** um JSON personalizado salvo com `vnext`/`servers` continua sendo recusado pelo core.
+
 ### Revisão geral 2026-10-10 (itens de prioridade alta corrigidos)
 - `links::looks_like_link` entrava em pânico com texto não ASCII (fatiava `&str` no meio de um
   caractere). Assinaturas com linhas em chinês/russo derrubavam o app.
