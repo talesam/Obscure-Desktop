@@ -2,7 +2,11 @@
 //! needs to open a TUN device, and can it have them at all (a `nosuid`
 //! mount ignores file capabilities)?
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::Ipv4Addr;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +25,7 @@ pub enum CapStatus {
 }
 
 unsafe extern "C" {
+    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
     fn getxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize)
     -> isize;
 }
@@ -105,40 +110,83 @@ pub fn is_nosuid_in(path: &Path, mounts: &str) -> bool {
     best.map(|(_, n)| n).unwrap_or(false)
 }
 
-/// `true` when the kernel has an IPv4 default route through `iface`
-/// (parsed from `/proc/net/route`, no privileges needed).
-pub fn has_default_route(iface: &str) -> bool {
-    std::fs::read_to_string("/proc/net/route")
-        .map(|t| has_default_route_in(iface, &t))
-        .unwrap_or(false)
+/// The interface the kernel sends traffic for `to` through, by its index, after
+/// every rule, table and metric. Other VPNs win over the tunnel in any of them.
+fn outgoing_interface(to: Ipv4Addr) -> Option<u32> {
+    const AF_NETLINK: c_int = 16;
+    const SOCK_RAW_CLOEXEC: c_int = 0o2_000_003;
+    const RTM_NEWROUTE: u16 = 24;
+    const RTM_GETROUTE: u16 = 26;
+    const NLM_F_REQUEST: u16 = 1;
+    const AF_INET: u8 = 2;
+    const RTA_DST: u16 = 1;
+
+    // SAFETY: takes no pointers.
+    let fd = unsafe { socket(AF_NETLINK, SOCK_RAW_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the kernel just handed out `fd`, and nothing else has it.
+    let mut kernel = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+
+    let mut request = Vec::with_capacity(36);
+    // nlmsghdr: length, type, flags, sequence, port.
+    request.extend(36u32.to_ne_bytes());
+    request.extend(RTM_GETROUTE.to_ne_bytes());
+    request.extend(NLM_F_REQUEST.to_ne_bytes());
+    request.extend([0; 8]);
+    // rtmsg: family, bits of the destination, and the rest left to the kernel.
+    request.extend([AF_INET, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // rtattr: length, type, value.
+    request.extend(8u16.to_ne_bytes());
+    request.extend(RTA_DST.to_ne_bytes());
+    request.extend(to.octets());
+    kernel.write_all(&request).ok()?;
+    // The kernel answered before the write returned.
+    let mut answer = [0; 4096];
+    let len = kernel.read(&mut answer).ok()?;
+    let answer = answer.get(..len)?;
+    (answer.get(4..6)? == RTM_NEWROUTE.to_ne_bytes())
+        .then(|| answer.get(28..).and_then(output_interface))
+        .flatten()
 }
 
-/// Of several default routes, the one with the lowest metric gets the traffic.
-pub fn has_default_route_in(iface: &str, table: &str) -> bool {
-    let defaults = table.lines().skip(1).filter_map(|line| {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let [name, "00000000", _, _, _, _, metric, "00000000", ..] = fields[..] else {
-            return None;
-        };
-        Some((metric.parse::<u32>().ok()?, name))
-    });
-    defaults
-        .min_by_key(|(metric, _)| *metric)
-        .is_some_and(|(_, name)| name == iface)
+/// Finds `RTA_OIF` among the attributes of a route.
+fn output_interface(mut attributes: &[u8]) -> Option<u32> {
+    const RTA_OIF: u16 = 4;
+    loop {
+        let (head, _) = attributes.split_first_chunk::<4>()?;
+        let len = usize::from(u16::from_ne_bytes([head[0], head[1]]));
+        if u16::from_ne_bytes([head[2], head[3]]) == RTA_OIF {
+            let index = attributes.get(4..len)?.try_into().ok()?;
+            return Some(u32::from_ne_bytes(index));
+        }
+        attributes = attributes.get(len.max(4).next_multiple_of(4)..)?;
+    }
 }
 
-/// Waits until the default route points at `iface`, which Xray sets up right
-/// after it starts.
+/// `true` when the IPv4 traffic to the internet leaves through `iface`.
+fn gets_the_traffic(iface: &str) -> bool {
+    // Reserved for documentation, so no one has a route just for it.
+    const ANYWHERE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    let index = std::fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
+        .ok()
+        .and_then(|index| index.trim().parse().ok());
+    index.is_some() && index == outgoing_interface(ANYWHERE)
+}
+
+/// Waits until the traffic goes through `iface`, for which Xray sets up a route
+/// right after it starts.
 ///
 /// # Errors
 ///
 /// [`Error::StartTimeout`] when that does not happen within `timeout`.
 pub async fn wait_until_routed(iface: &str, timeout: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    while !has_default_route(iface) {
+    while !gets_the_traffic(iface) {
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::StartTimeout(format!(
-                "tunnel {iface}: no default route"
+                "tunnel {iface}: the traffic takes another route"
             )));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -253,24 +301,33 @@ tmpfs /home/u/.local/share/flatpak tmpfs rw,nosuid,nodev 0 0
     }
 
     #[test]
-    fn default_route_parsing() {
-        let table = "\
-Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
-obscure0\t00000000\t00000000\t0001\t0\t0\t1\t00000000\t0\t0\t0
-wlp2s0\t00000000\t0144A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
-wlp2s0\t0044A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
-";
-        assert!(has_default_route_in("obscure0", table));
-        assert!(!has_default_route_in("wlp2s0", table));
-        assert!(!has_default_route_in("tun9", table));
-        assert!(!has_default_route_in("obscure0", "Iface\tDestination\n"));
+    fn kernel_names_the_interface() {
+        let loopback = std::fs::read_to_string("/sys/class/net/lo/ifindex").unwrap();
+        assert_eq!(
+            outgoing_interface(Ipv4Addr::LOCALHOST),
+            loopback.trim().parse().ok()
+        );
+        // Only this computer is there.
+        assert!(!gets_the_traffic("lo"));
+    }
 
-        // One without a metric goes before the tunnel, whose own is 1.
-        let table = &format!("{table}eth0\t00000000\t0144A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n");
-        assert!(!has_default_route_in("obscure0", table));
-        // Half of the addresses (0.0.0.0/1) is no default route.
-        let half = "Iface\nobscure0\t00000000\t00000000\t0001\t0\t0\t1\t00000080\t0\t0\t0\n";
-        assert!(!has_default_route_in("obscure0", half));
+    #[test]
+    fn cut_attributes_are_refused() {
+        // A table (RTA_TABLE, 15) before the interface 7.
+        let route = [
+            [8u16, 15, 254, 0].map(u16::to_ne_bytes).concat(),
+            [8u16, 4].map(u16::to_ne_bytes).concat(),
+            7u32.to_ne_bytes().to_vec(),
+        ]
+        .concat();
+        assert_eq!(output_interface(&route), Some(7));
+        for len in 0..route.len() {
+            assert_eq!(output_interface(&route[..len]), None, "{len}");
+        }
+        for len in 0..8u16 {
+            let head = [len, 4].map(u16::to_ne_bytes).concat();
+            assert_eq!(output_interface(&head), None, "{len}");
+        }
     }
 
     #[tokio::test]
@@ -278,7 +335,7 @@ wlp2s0\t0044A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         let err = wait_until_routed("nonexistent0", Duration::from_millis(600))
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::StartTimeout(ref m) if m.contains("no default route")));
+        assert!(matches!(err, Error::StartTimeout(ref m) if m.starts_with("tunnel nonexistent0")));
     }
 
     #[test]
