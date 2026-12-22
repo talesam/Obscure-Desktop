@@ -218,6 +218,10 @@ impl PreferencesDialog {
                 move |_| {
                     dialog.imp().rules.borrow_mut().remove(i);
                     dialog.commit_rules();
+                    if dialog.imp().rules.borrow().is_empty() {
+                        // The list goes away with the focus.
+                        dialog.imp().add_rule_button.grab_focus();
+                    }
                 }
             ));
             row.add_suffix(&remove);

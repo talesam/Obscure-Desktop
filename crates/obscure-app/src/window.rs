@@ -465,7 +465,16 @@ impl ObscureWindow {
                     glib::idle_add_local_once(move || win.focus_page());
                 }
             ));
-        } else if self.manager().has_servers() {
+            return;
+        }
+        // What has it outside the page stays in use. A toast is no place for it:
+        // one with the focus never goes away.
+        let kept = GtkWindowExt::focus(self)
+            .is_some_and(|widget| !widget.is_ancestor(&*self.imp().toast_overlay));
+        if kept {
+            return;
+        }
+        if self.manager().has_servers() {
             self.imp().connect_button.grab_focus();
         } else {
             self.imp().add_button.grab_focus();
