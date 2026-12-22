@@ -103,6 +103,10 @@ msgstr "Adicionar servidor"
 msgid "Main Menu"
 msgstr "Menu principal"
 
+#: crates/obscure-app/src/ui/window.blp:40
+msgid "A custom configuration is in use instead of the chosen server."
+msgstr "Uma configuração personalizada está em uso no lugar do servidor escolhido."
+
 #: crates/obscure-app/src/ui/window.blp:39
 msgid "Paste a link or a subscription to get started."
 msgstr "Cole um link ou uma assinatura para começar."
@@ -132,8 +136,8 @@ msgid "Tunnel"
 msgstr "Túnel"
 
 #: crates/obscure-app/src/ui/window.blp:184
-msgid "All traffic from this computer, every app. Asks for your password once."
-msgstr "Todo o tráfego deste computador, de todos os apps. Pede sua senha uma vez."
+msgid "All traffic from this computer, every app. Asks for your password."
+msgstr "Todo o tráfego deste computador, de todos os apps. Pede sua senha."
 
 #: crates/obscure-app/src/ui/window.blp:190
 msgid "What goes through the connection"
@@ -214,6 +218,10 @@ msgstr "_Sobre o Obscure"
 #: crates/obscure-app/src/ui/shortcuts-dialog.blp:6 crates/obscure-app/src/ui/preferences-dialog.blp:10
 msgid "General"
 msgstr "Geral"
+
+#: crates/obscure-app/src/ui/shortcuts-dialog.blp:9
+msgid "Add the copied link"
+msgstr "Adicionar o link copiado"
 
 #: crates/obscure-app/src/ui/shortcuts-dialog.blp:9 crates/obscure-app/src/ui/preferences-dialog.blp:5
 msgid "Preferences"
@@ -648,6 +656,10 @@ msgstr "O modo túnel precisa da sua permissão para direcionar todo o tráfego.
 msgid "The custom configuration is not valid JSON."
 msgstr "A configuração personalizada não é um JSON válido."
 
+#: crates/obscure-app/src/humanize.rs:77
+msgid "No TLS"
+msgstr "Sem TLS"
+
 #: crates/obscure-app/src/import_dialog.rs:60 crates/obscure-app/src/import_dialog.rs:259
 msgid "No valid link found."
 msgstr "Nenhum link válido encontrado."
@@ -778,6 +790,26 @@ msgstr[1] "%n servidores"
 msgid "%a of %b used"
 msgstr "%a de %b usados"
 
+#: crates/obscure-app/src/subscription_object.rs:89
+msgid "%s used"
+msgstr "%s usados"
+
+#: crates/obscure-app/src/subscription_object.rs:96
+msgid "used up"
+msgstr "esgotado"
+
+#: crates/obscure-app/src/subscription_object.rs:98
+msgid "almost used up"
+msgstr "quase esgotado"
+
+#: crates/obscure-app/src/subscription_object.rs:100
+msgid "running low"
+msgstr "acabando"
+
+#: crates/obscure-app/src/subscription_object.rs:117
+msgid "expired on %d"
+msgstr "expirou em %d"
+
 #: crates/obscure-app/src/subscription_object.rs:71
 msgid "expires %d"
 msgstr "expira em %d"
@@ -851,6 +883,10 @@ msgstr "Usar esta configuração"
 msgid "Back to Automatic"
 msgstr "Voltar ao automático"
 
+#: crates/obscure-app/src/ui/window.blp:48
+msgid "Close"
+msgstr "Fechar"
+
 #: crates/obscure-app/src/ui/json-dialog.blp:38
 msgid "Discard the custom configuration and let Obscure generate it again"
 msgstr "Descartar a configuração personalizada e deixar o Obscure gerar de novo"
@@ -862,6 +898,14 @@ msgstr "Só mude isto se conhecer o formato de configuração do Xray. Uma confi
 #: crates/obscure-app/src/json_dialog.rs:71
 msgid "Back to the automatic configuration."
 msgstr "De volta à configuração automática."
+
+#: crates/obscure-app/src/window.rs:414
+msgid "Undo"
+msgstr "Desfazer"
+
+#: crates/obscure-app/src/window.rs:629
+msgid "Data used"
+msgstr "Dados usados"
 
 #: crates/obscure-app/src/json_dialog.rs:97
 msgid "Select a server first."
