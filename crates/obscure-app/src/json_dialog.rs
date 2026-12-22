@@ -35,8 +35,8 @@ mod imp {
         pub result_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub result_scroller: TemplateChild<gtk::ScrolledWindow>,
-        /// The engine is looking at the text.
-        pub checking: std::cell::Cell<bool>,
+        /// Counts the checks: only the result of the last one is told.
+        pub checks: std::cell::Cell<u32>,
         pub manager: std::cell::OnceCell<ConnectionManager>,
     }
 
@@ -193,6 +193,10 @@ impl JsonDialog {
 
     /// Runs `xray run -test` on the text; on success and `apply`, stores it.
     fn validate(&self, apply: bool) {
+        // The buttons stay sensitive meanwhile, or the one in use would lose the
+        // focus.
+        let check = self.imp().checks.get() + 1;
+        self.imp().checks.set(check);
         let text = self.text();
         let value: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -211,14 +215,10 @@ impl JsonDialog {
             self.show_result(&override_port_message(port), true);
             return;
         }
-        // The buttons stay sensitive, or the one in use would lose the focus.
-        if imp.checking.replace(true) {
-            return;
-        }
         imp.result_scroller.set_visible(false);
         let core_dir = paths::core_dir();
         let task = crate::runtime::runtime().spawn(async move {
-            let path = paths::cache_dir().join("config-check.json");
+            let path = paths::cache_dir().join(format!("config-check-{check}.json"));
             write_config(&path, &value)?;
             let sup = Supervisor::new(core_dir.join("xray"), core_dir);
             let r = sup.test_config(&path).await;
@@ -230,7 +230,9 @@ impl JsonDialog {
             self,
             async move {
                 let checked = task.await;
-                dialog.imp().checking.set(false);
+                if dialog.imp().checks.get() != check {
+                    return;
+                }
                 match checked {
                     Ok(Ok(())) => {
                         if apply {
