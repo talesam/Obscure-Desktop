@@ -5,6 +5,7 @@ use std::net::IpAddr;
 
 use serde_json::{Value, json};
 
+use crate::error::{Error, Result};
 use crate::links::{Auth, Protocol, Security, Server, Transport, split_list, xhttp_extra_object};
 use crate::profile::{RoutePreset, RouteRule, RuleTarget};
 
@@ -69,9 +70,27 @@ pub fn build(opts: &ConfigOptions) -> Value {
     });
 
     if let Some(port) = opts.api_port {
-        cfg["api"] = json!({ "tag": "api", "listen": format!("127.0.0.1:{port}"), "services": ["StatsService"] });
+        cfg["api"] = api(port);
     }
     cfg
+}
+
+fn api(port: u16) -> Value {
+    json!({ "tag": "api", "listen": format!("127.0.0.1:{port}"), "services": ["StatsService"] })
+}
+
+/// The user's own configuration, with the API added so that traffic
+/// statistics keep working.
+///
+/// # Errors
+///
+/// [`Error::InvalidOverride`] when `raw` is not a JSON object.
+pub fn with_api(raw: &str, port: u16) -> Result<Value> {
+    let mut fields: serde_json::Map<String, Value> =
+        serde_json::from_str(raw).map_err(|e| Error::InvalidOverride(e.to_string()))?;
+    fields.insert("api".into(), api(port));
+    fields.entry("stats").or_insert_with(|| json!({}));
+    Ok(Value::Object(fields))
 }
 
 fn inbounds(opts: &ConfigOptions) -> Value {
@@ -584,6 +603,21 @@ mod tests {
                 .iter()
                 .any(|r| r["outboundTag"] == "dns-out")
         );
+    }
+
+    #[test]
+    fn own_configuration_must_be_object() {
+        for bad in ["[]", "5", "null", "\"x\"", "{", ""] {
+            assert!(
+                matches!(with_api(bad, 10085), Err(Error::InvalidOverride(_))),
+                "{bad}"
+            );
+        }
+        let kept = with_api(r#"{"log":{"loglevel":"debug"},"stats":{"x":1}}"#, 10085).unwrap();
+        assert_eq!(kept["log"]["loglevel"], "debug");
+        assert_eq!(kept["stats"]["x"], 1);
+        assert_eq!(kept["api"]["listen"], "127.0.0.1:10085");
+        assert_eq!(with_api("{}", 1).unwrap()["stats"], json!({}));
     }
 
     #[test]

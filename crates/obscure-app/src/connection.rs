@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gio, glib::clone};
 use obscure_core::access::{AccessEvent, parse_access_line};
-use obscure_core::config::{ConfigOptions, build};
+use obscure_core::config::{ConfigOptions, build, with_api};
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
@@ -1364,16 +1364,7 @@ async fn setup_session(
     let [api_port] = free_ports()?;
     let tunnel = params.apply_mode == ApplyMode::Tunnel;
     let cfg = match &params.config_override {
-        Some(raw) => {
-            let mut v = serde_json::from_str::<serde_json::Value>(raw)
-                .map_err(|e| Error::InvalidOverride(e.to_string()))?;
-            // Keep stats reachable even with a custom config.
-            v["api"] = serde_json::json!({ "tag": "api", "listen": format!("127.0.0.1:{api_port}"), "services": ["StatsService"] });
-            if v.get("stats").is_none() {
-                v["stats"] = serde_json::json!({});
-            }
-            v
-        }
+        Some(raw) => with_api(raw, api_port)?,
         None => {
             let mut opts = ConfigOptions::new(&params.server);
             opts.local_port = params.local_port;
