@@ -35,6 +35,32 @@ pub struct KdeBackup {
     pub no_proxy_for: Option<String>,
 }
 
+impl GnomeBackup {
+    /// `true` if this is exactly what `gnome_write` applies for `port`.
+    fn points_at(&self, port: u16) -> bool {
+        self.mode == "manual"
+            && [&self.http, &self.https, &self.socks]
+                .iter()
+                .all(|(host, p)| host == "127.0.0.1" && *p == i32::from(port))
+    }
+}
+
+impl KdeBackup {
+    /// `true` if this is what `kde_write` applies for `port`; KDE's own
+    /// settings page rewrites the space before the port as a colon.
+    fn points_at(&self, port: u16) -> bool {
+        let is = |value: &Option<String>, scheme: &str| {
+            value
+                .as_deref()
+                .is_some_and(|v| v.replace(' ', ":") == format!("{scheme}://127.0.0.1:{port}"))
+        };
+        self.proxy_type.as_deref() == Some("1")
+            && is(&self.http_proxy, "http")
+            && is(&self.https_proxy, "http")
+            && is(&self.socks_proxy, "socks")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProxyBackup {
     pub gnome: Option<GnomeBackup>,
@@ -194,20 +220,51 @@ impl SysProxy {
         let Some(backup) = state.proxy_backup.take() else {
             return Ok(());
         };
-        if let Some(b) = backup.gnome.clone() {
-            gnome_blocking(move || {
-                if let Some(g) = gnome_settings() {
-                    gnome_restore(&g, &b);
-                }
-            })
-            .await?;
-        }
+        let gnome = match backup.gnome {
+            Some(b) => {
+                gnome_blocking(move || gnome_settings().map_or(Ok(()), |g| gnome_restore(&g, &b)))
+                    .await
+                    .flatten()
+            }
+            None => Ok(()),
+        };
         if let Some(b) = &backup.kde
             && kde_available()
         {
             kde_restore(b).await?;
         }
+        gnome?;
         state.save(&self.state_file)
+    }
+
+    /// Turns the system proxy off if it still points at our `port` while
+    /// nothing listens there, which `restore` cannot undo without a backup.
+    /// Returns `true` if something was turned off.
+    ///
+    /// Call it only while no core of ours is running.
+    pub async fn release_stray(&self, port: u16) -> Result<bool> {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return Ok(false);
+        }
+        let gnome = gnome_blocking(move || match gnome_settings() {
+            Some(g) if gnome_read(&g).points_at(port) => {
+                gnome_set_mode(&g, "none")?;
+                gio::Settings::sync();
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+        .await
+        .flatten();
+        let kde = kde_available() && kde_read(&self.kioslaverc).points_at(port);
+        if kde {
+            kwrite("ProxyType", Some("0")).await?;
+            kde_notify().await?;
+        }
+        Ok(gnome? || kde)
     }
 }
 
@@ -284,9 +341,18 @@ fn gnome_write(g: &GnomeSettings, port: u16) {
     gio::Settings::sync();
 }
 
-fn gnome_restore(g: &GnomeSettings, b: &GnomeBackup) {
+fn gnome_set_mode(g: &GnomeSettings, mode: &str) -> Result<()> {
+    g.root
+        .set_string("mode", mode)
+        .map_err(|e| Error::SysProxy(format!("gsettings: cannot set mode: {e}")))
+}
+
+fn gnome_restore(g: &GnomeSettings, b: &GnomeBackup) -> Result<()> {
     // Mode first: switching away from manual is what matters most.
-    let _ = g.root.set_string("mode", &b.mode);
+    // A locked key never changed, so there is nothing to undo.
+    if g.root.string("mode") != b.mode {
+        gnome_set_mode(g, &b.mode)?;
+    }
     let _ = g.root.set_boolean("use-same-proxy", b.use_same_proxy);
     let hosts: Vec<&str> = b.ignore_hosts.iter().map(String::as_str).collect();
     let _ = g.root.set_strv("ignore-hosts", hosts.as_slice());
@@ -300,6 +366,7 @@ fn gnome_restore(g: &GnomeSettings, b: &GnomeBackup) {
     }
     let _ = g.http.set_boolean("enabled", b.http_enabled);
     gio::Settings::sync();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

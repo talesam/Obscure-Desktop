@@ -812,24 +812,33 @@ impl ConnectionManager {
 
     // -- connection ---------------------------------------------------------
 
-    /// Restores a system proxy left behind by a crash. Returns `true` if
-    /// something was restored.
+    /// Restores a system proxy left behind by a previous session. Returns
+    /// `true` if something was restored.
     pub fn recover_from_crash(&self) -> bool {
         // A core left running by a killed app would keep the port (and, in
         // tunnel mode, the routes) while nothing controls it.
         runtime().block_on(core_supervisor().stop_orphan());
         let sysproxy = SysProxy::new(paths::state_file());
-        if !sysproxy.is_dirty() {
-            return false;
-        }
-        tracing::warn!("previous session left the system proxy applied; restoring");
-        match runtime().block_on(sysproxy.restore()) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::error!("restore failed: {e}");
-                false
+        let mut restored = false;
+        if sysproxy.is_dirty() {
+            tracing::warn!("previous session left the system proxy applied; restoring");
+            match runtime().block_on(sysproxy.restore()) {
+                Ok(()) => restored = true,
+                Err(e) => tracing::error!("restore failed: {e}"),
             }
         }
+        let (mode, port) = {
+            let p = self.imp().profiles.borrow();
+            (p.apply_mode, p.local_port)
+        };
+        // In the other modes a proxy on our port is the user's own setting.
+        if mode == ApplyMode::SystemProxy {
+            match runtime().block_on(sysproxy.release_stray(port)) {
+                Ok(released) => restored |= released,
+                Err(e) => tracing::error!("cannot turn off the leftover system proxy: {e}"),
+            }
+        }
+        restored
     }
 
     pub fn toggle(&self) {
@@ -1159,9 +1168,22 @@ async fn actor(
     let sysproxy = SysProxy::new(paths::state_file());
     let system_proxy = params.apply_mode == ApplyMode::SystemProxy;
 
+    // Before the setup, so a failed connection never leaves the desktop on a
+    // dead port and `apply` never saves our own values as the user's.
+    if system_proxy {
+        restore_proxy(&sysproxy, &ui).await;
+        match sysproxy.release_stray(params.local_port).await {
+            Ok(true) => send(UiEvent::Log("leftover system proxy turned off".into())),
+            Ok(false) => {}
+            Err(e) => send(UiEvent::Log(format!(
+                "cannot turn off the leftover system proxy: {e}"
+            ))),
+        }
+    }
+
     // Everything up to "connected" can be cancelled: dropping the future
     // kills a half-started core (`kill_on_drop`) and the polkit prompt.
-    let setup = setup_session(&params, &manager, &supervisor, &sysproxy, &ui);
+    let setup = setup_session(&params, &manager, &supervisor, &ui);
     let ready = tokio::select! {
         r = setup => r,
         _ = cmds.recv() => {
@@ -1186,6 +1208,13 @@ async fn actor(
             return;
         }
     };
+    // Outside the cancellable setup: dropping `apply` halfway would leave its
+    // writes racing with the restore.
+    if system_proxy && let Err(e) = sysproxy.apply(params.local_port).await {
+        // Not fatal: the local proxy works; tell the user via the log.
+        tracing::warn!("system proxy not applied: {e}");
+        send(UiEvent::Log(format!("system proxy not applied: {e}")));
+    }
     send(UiEvent::Connected { first: true });
 
     // Refresh geo data in the background at most once a day.
@@ -1275,12 +1304,11 @@ struct Ready {
 }
 
 /// Installs/updates the core, writes the config, gets tunnel permission,
-/// starts Xray, waits for the tunnel route and applies the system proxy.
+/// starts Xray and waits for the tunnel route.
 async fn setup_session(
     params: &SessionParams,
     manager: &CoreManager,
     supervisor: &Supervisor,
-    sysproxy: &SysProxy,
     ui: &async_channel::Sender<UiEvent>,
 ) -> obscure_core::Result<Ready> {
     let send = |ev: UiEvent| {
@@ -1379,13 +1407,6 @@ async fn setup_session(
         ));
     }
 
-    if params.apply_mode == ApplyMode::SystemProxy
-        && let Err(e) = sysproxy.apply(params.local_port).await
-    {
-        // Not fatal: the local proxy works; tell the user via the log.
-        tracing::warn!("system proxy not applied: {e}");
-        send(UiEvent::Log(format!("system proxy not applied: {e}")));
-    }
     Ok(Ready {
         core,
         api_port,
