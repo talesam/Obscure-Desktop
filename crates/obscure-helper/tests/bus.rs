@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -133,15 +134,17 @@ async fn grant_follows_polkit() {
             )
             .await;
         match reply {
-            Err(zbus::Error::MethodError(name, _, _)) => name.to_string(),
-            other => format!("{other:?}"),
+            Err(zbus::Error::MethodError(name, text, _)) => {
+                (name.to_string(), text.unwrap_or_default())
+            }
+            other => (String::new(), format!("{other:?}")),
         }
     };
     let denied = "org.freedesktop.DBus.Error.AccessDenied";
 
     // Nothing of its own reaches the dialog.
     assert_eq!(
-        grant("/x\nTrusted/obscure/core/xray").await,
+        grant("/x\nTrusted/obscure/core/xray").await.0,
         "org.freedesktop.DBus.Error.InvalidArgs"
     );
     assert!(asked.lock().unwrap().is_empty());
@@ -154,7 +157,7 @@ async fn grant_follows_polkit() {
         ((true, false), "org.freedesktop.DBus.Error.Failed"),
     ] {
         *answer.lock().unwrap() = reply;
-        assert_eq!(grant(missing).await, error, "{reply:?}");
+        assert_eq!(grant(missing).await.0, error, "{reply:?}");
         assert_eq!(
             asked.lock().unwrap().pop(),
             Some((
@@ -163,4 +166,19 @@ async fn grant_follows_polkit() {
             ))
         );
     }
+
+    // The caller's own file passes the owner check: without root, only the
+    // capability itself is refused.
+    let core = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .join("obscure/core");
+    std::fs::create_dir_all(&core).unwrap();
+    let xray = core.join("xray");
+    std::fs::write(&xray, b"x").unwrap();
+    std::fs::set_permissions(&xray, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, text) = grant(xray.to_str().expect("UTF-8")).await;
+    assert!(
+        text.contains("capabilities") || text.contains("cap_net_admin"),
+        "{text}"
+    );
 }
