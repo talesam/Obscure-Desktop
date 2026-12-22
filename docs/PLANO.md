@@ -164,6 +164,8 @@ Obscure-Desktop/
   - **Inteligente** (padrão): `geoip:private` → direct; `geosite:category-ads-all` → block; resto → proxy.
   - **Só bloqueados**: lista de domínios do usuário → proxy; resto → direct.
 - `stats` + `policy.system.statsOutbound*` ligados.
+- Sonda: dois inbounds `dokodemo-door` em portas locais livres, com destino fixo (`probe::TARGETS`); a primeira regra os manda ao `proxy`. Sem resposta, a conexão falha.
+
 Suporte de protocolos (fase 1): **VLESS** (raw/ws/grpc/xhttp/httpupgrade; tls/reality; flow vision), **VMess**, **Trojan**, **Shadowsocks** (incl. 2022). Fase 3: WireGuard, Hysteria2 (Xray suporta cliente Hy2), SOCKS/HTTP upstream.
 
 ### 3.5 Share links e assinaturas
@@ -180,7 +182,7 @@ Suporte de protocolos (fase 1): **VLESS** (raw/ws/grpc/xhttp/httpupgrade; tls/re
 - Referência: `sysproxy-rs` (Clash Verge Rev).
 
 ### 3.7 Modo TUN (Avançado, fase 4)
-- Usar o **inbound `tun` nativo do Xray**: `gateway`, `autoSystemRoutingTable: ["0.0.0.0/0","::/0"]`, `autoOutboundsInterface: "auto"`. Dispensa sing-box e tun2socks. **Atenção: endereço e rotas automáticos no Linux só existem a partir do v26.7.11** (`ensure_tun_capable` garante isso; versões antigas só criam a interface). O próprio Xray completa o handshake TCP das conexões do túnel, então "conectado" só vale quando um servidor TLS público devolve bytes (`tun::PROBES`). Gateway em 198.18.0.1/30 (faixa de benchmark, RFC 2544) para não colidir com as bridges 172.x do Docker.
+- Usar o **inbound `tun` nativo do Xray**: `gateway`, `autoSystemRoutingTable: ["0.0.0.0/0","::/0"]`, `autoOutboundsInterface: "auto"`. Dispensa sing-box e tun2socks. **Atenção: endereço e rotas automáticos no Linux só existem a partir do v26.7.11** (`ensure_tun_capable` garante isso; versões antigas só criam a interface). O próprio Xray completa o handshake TCP das conexões do túnel, então "conectado" só vale quando um servidor TLS público devolve bytes (`probe::TARGETS`, ver 3.4). Gateway em 198.18.0.1/30 (faixa de benchmark, RFC 2544) para não colidir com as bridges 172.x do Docker.
 - Privilégio, em dois níveis:
   1. **Simples (primeiro):** botão "Conceder permissão" → `pkexec setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep <xray>` com arquivo `.policy` próprio. Reaplicado automaticamente após atualizar o core. Funciona em instalação nativa (Arch/AUR).
   2. **Robusto (depois):** `obscure-helper` como serviço D-Bus de sistema ativado por polkit, que abre `/dev/net/tun`, configura rotas e passa o fd via `XRAY_TUN_FD`. É o único caminho viável para Flatpak (via `flatpak-spawn --host` ou serviço pré-instalado) e AppImage (`nosuid`).
@@ -190,13 +192,13 @@ Suporte de protocolos (fase 1): **VLESS** (raw/ws/grpc/xhttp/httpupgrade; tls/re
 ### 3.8 Latência
 - Teste rápido: TCP handshake até `host:port` (ms), colorido verde < 150, amarelo < 400, vermelho acima; sem tocar no Xray.
 - Teste real (opcional, "Testar conexão"): sobe instância temporária do Xray com inbound socks em porta aleatória e faz `HEAD https://www.gstatic.com/generate_204` via `reqwest::Proxy`.
-- "Testar todos" com concorrência limitada (8), ordenação por resultado, "Auto: melhor servidor" como perfil virtual.
+- "Testar todos" com concorrência limitada (8; 64 no Automático, que para 500 ms depois da primeira resposta), ordenação por resultado, "Auto: melhor servidor" como perfil virtual.
 
 ### 3.9 Tray, autostart, notificações
 - Tray via `ksni` (SNI), **opcional** e desligado se não houver host SNI (GNOME sem extensão). Ícone espelha estado; menu: Conectar/Desconectar, trocar servidor, Sair.
 - Autostart via portal Background (`ashpd`), com flag `--start-minimized`/`--connect`.
 - Notificações via `gio::Notification` (funciona em Flatpak).
-- Single-instance pelo próprio GApplication (`HANDLES_OPEN` para links).
+- Single-instance pelo próprio GApplication (`HANDLES_OPEN` para links; `HANDLES_COMMAND_LINE` para os da linha de comando, que o `GFile` alteraria).
 
 ---
 
@@ -299,6 +301,23 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
 ---
 
 ## 8. Registro de progresso e pendências
+
+### Conexão só com servidor que responde (2026-12-22)
+- Em todos os modos, "Conectado" e o proxy do sistema só vêm depois que um servidor TLS público
+  responde através do servidor escolhido (até 15 s). A sonda usa inbounds locais próprios
+  (`ConfigOptions::probe_ports`), e a primeira regra de roteamento os manda ao servidor, qualquer
+  que seja o preset. Não aparece em "Conexões ao vivo".
+- "Conectar ao iniciar" continua tentando, com a espera de `RestartPolicy`, enquanto a rede não
+  responde.
+- `Wish`, em `connection.rs`, guarda o último pedido do usuário e é o único que decide o que vem
+  depois do fim de uma sessão.
+- Um JSON personalizado não passa pela sonda local: no túnel os alvos são sondados direto pela
+  rota; nos modos de proxy não há sonda.
+- **Pendente:** teste do túnel real com a sonda nova (precisa de senha) e da recusa do atalho global
+  num portal de verdade.
+- **Limite conhecido:** um link aberto pelo método D-Bus `Open` ainda passa pelo `GFile`, que
+  acrescenta "/". O `.desktop` abre pela linha de comando e não é afetado.
+- **Pendente:** 4 strings novas só em inglês e pt_BR; faltam nos outros 27 catálogos.
 
 ### Xray 26.12.22 e proxy preso (2026-12-22)
 - O Xray 26.12.22 recusa `settings.vnext`/`settings.servers` nos outbounds VLESS, VMess, Trojan,
