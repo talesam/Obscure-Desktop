@@ -241,6 +241,17 @@ fn notifications(m: &ConnectionManager) -> std::rc::Rc<RefCell<Vec<String>>> {
     told
 }
 
+/// The id of each failure that is over, as they are told.
+fn settled_failures(m: &ConnectionManager) -> std::rc::Rc<RefCell<Vec<String>>> {
+    let told = std::rc::Rc::<RefCell<Vec<String>>>::default();
+    let list = told.clone();
+    m.connect_local("settled", false, move |values| {
+        list.borrow_mut().push(values[1].get().unwrap());
+        None
+    });
+    told
+}
+
 async fn pause(ms: u64) {
     glib::timeout_future(Duration::from_millis(ms)).await;
 }
@@ -782,7 +793,10 @@ fn stuck_proxy_is_told_and_retried() {
 
         // At the next start of the program, and with any other mode.
         assert!(!m.recover_from_crash());
-        assert_eq!(m.take_startup_warning(), Some(stuck_proxy_message()));
+        assert_eq!(
+            m.take_startup_warning(),
+            Some((STUCK_PROXY_NOTE, stuck_proxy_message()))
+        );
         // A failure right after it is one more notification.
         let ids = std::rc::Rc::<RefCell<Vec<String>>>::default();
         let list = ids.clone();
@@ -797,17 +811,13 @@ fn stuck_proxy_is_told_and_retried() {
         t.mark("refused-1001", false);
 
         // The advice goes once it would do harm.
-        let settled = std::rc::Rc::new(Cell::new(false));
-        let seen = settled.clone();
-        m.connect_local("proxy-settled", false, move |_| {
-            seen.set(true);
-            None
-        });
+        let settled = settled_failures(&m);
         t.lock_kde(false);
         m.set_apply_mode_from_ui("local_only");
         m.connect();
         until(10, || m.connected()).await;
-        assert!(settled.get() && !left.is_dirty());
+        assert!(settled.borrow().contains(&STUCK_PROXY_NOTE.to_owned()));
+        assert!(!left.is_dirty());
         m.shutdown();
     });
 }
@@ -1185,8 +1195,10 @@ fn failed_save_told_once() {
 
         std::fs::remove_file(&config).unwrap();
         std::fs::rename(&aside, &config).unwrap();
+        let settled = settled_failures(&m);
         m.rename_server(&id, "ABCD");
         assert_eq!(told.get(), 1);
+        assert_eq!(*settled.borrow(), [FAILED_SAVE]);
         std::fs::rename(&config, &aside).unwrap();
         std::fs::write(&config, "").unwrap();
         m.rename_server(&id, "ABCDE");

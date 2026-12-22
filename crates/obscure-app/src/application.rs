@@ -83,6 +83,9 @@ mod imp {
                 }
             });
             self.obj().setup_notifications();
+            if self.recovered.get() {
+                self.obj().withdraw_notification(STUCK_PROXY_NOTE);
+            }
             self.obj().setup_global_shortcut();
             self.first_activation.set(true);
             self.obj().manager().refresh_due_subscriptions();
@@ -309,6 +312,8 @@ impl ObscureApplication {
                     .active_window()
                     .is_some_and(|w| w.is_visible() && w.is_active());
                 if !important && window_visible {
+                    // The window tells; an older one with this id does not hold.
+                    app.withdraw_notification(&id);
                     return;
                 }
                 let notification = gio::Notification::new(&title);
@@ -319,12 +324,12 @@ impl ObscureApplication {
             }),
         );
         self.manager().connect_closure(
-            "proxy-settled",
+            "settled",
             false,
             glib::closure_local!(
                 #[weak(rename_to = app)]
                 self,
-                move |_m: ConnectionManager| app.withdraw_notification(STUCK_PROXY_NOTE)
+                move |_m: ConnectionManager, id: String| app.withdraw_notification(&id)
             ),
         );
         let activate = gio::ActionEntry::builder("activate-window")

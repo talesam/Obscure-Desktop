@@ -53,6 +53,9 @@ const AUTOMATIC_CANDIDATES: usize = 3;
 /// The notification about a system proxy that could not be turned off.
 pub const STUCK_PROXY_NOTE: &str = "stuck-proxy";
 
+/// The failure to save the settings, and its notification.
+const FAILED_SAVE: &str = "failed-save";
+
 /// The notification on whether there is a connection.
 const STATE_NOTE: &str = "connection-state";
 
@@ -248,8 +251,9 @@ mod imp {
         pub shown: tokio::sync::watch::Sender<bool>,
         /// The running latency test.
         pub latency_test: RefCell<Option<tokio::task::AbortHandle>>,
-        /// Shown once by the first window (e.g. unreadable profiles file).
-        pub startup_warning: RefCell<Option<String>>,
+        /// Shown once by the first window, with the id of the failure (e.g.
+        /// unreadable profiles file).
+        pub startup_warning: RefCell<Option<(&'static str, String)>>,
     }
 
     impl Default for ConnectionManager {
@@ -303,10 +307,14 @@ mod imp {
             static SIGNALS: OnceLock<Vec<glib::subclass::Signal>> = OnceLock::new();
             SIGNALS.get_or_init(|| {
                 vec![
-                    // `last_error` has a new message for the user.
-                    glib::subclass::Signal::builder("failed").build(),
-                    // The advice of `stuck_proxy_message` no longer holds.
-                    glib::subclass::Signal::builder("proxy-settled").build(),
+                    // `last_error` has a new message for the user, about (id).
+                    glib::subclass::Signal::builder("failed")
+                        .param_types([String::static_type()])
+                        .build(),
+                    // The failure with this id is over.
+                    glib::subclass::Signal::builder("settled")
+                        .param_types([String::static_type()])
+                        .build(),
                     // Emitted for every new log line (String).
                     glib::subclass::Signal::builder("log-line")
                         .param_types([String::static_type()])
@@ -354,14 +362,14 @@ impl ConnectionManager {
         let (profiles, problem) = Profiles::load_or_recover(&paths::profiles_file());
         self.imp()
             .startup_warning
-            .replace(problem.map(load_problem_message));
+            .replace(problem.map(|p| ("unreadable-profiles", load_problem_message(p))));
         *self.imp().profiles.borrow_mut() = profiles;
         self.sync_from_profiles();
         self.resolve_countries();
     }
 
     /// A message for the user that arose before any window existed.
-    pub fn take_startup_warning(&self) -> Option<String> {
+    pub fn take_startup_warning(&self) -> Option<(&'static str, String)> {
         self.imp().startup_warning.take()
     }
 
@@ -374,11 +382,13 @@ impl ConnectionManager {
             tracing::error!("cannot save profiles: {e}");
             if !failed_before {
                 self.report_failure(
-                    "failed-save",
+                    FAILED_SAVE,
                     &gettext("Could not read or write Obscure's files."),
                     gettext("Changes not saved. They will be lost when you quit."),
                 );
             }
+        } else if failed_before {
+            self.emit_by_name::<()>("settled", &[&FAILED_SAVE]);
         }
     }
 
@@ -386,7 +396,7 @@ impl ConnectionManager {
     /// the last one with this `id`.
     fn report_failure(&self, id: &str, title: &str, message: String) {
         self.imp().last_error.replace(Some(message.clone()));
-        self.emit_by_name::<()>("failed", &[]);
+        self.emit_by_name::<()>("failed", &[&id]);
         self.emit_by_name::<()>("notification", &[&id, &title, &message, &true]);
     }
 
@@ -990,7 +1000,7 @@ impl ConnectionManager {
                     self.imp()
                         .startup_warning
                         .borrow_mut()
-                        .get_or_insert_with(stuck_proxy_message);
+                        .get_or_insert_with(|| (STUCK_PROXY_NOTE, stuck_proxy_message()));
                 }
             }
         }
@@ -1334,12 +1344,7 @@ impl ConnectionManager {
                     );
                 }
             }
-            UiEvent::ProxySettled => {
-                let mut warning = self.imp().startup_warning.borrow_mut();
-                warning.take_if(|w| *w == stuck_proxy_message());
-                drop(warning);
-                self.emit_by_name::<()>("proxy-settled", &[]);
-            }
+            UiEvent::ProxySettled => self.settle_stuck_proxy(),
             // Sent before the session heard that it has to end.
             _ if ending => {}
             UiEvent::Progress(p) => match p {
@@ -1423,6 +1428,9 @@ impl ConnectionManager {
                 self.set_busy(false);
                 self.set_connected(true);
                 let mode = self.imp().profiles.borrow().apply_mode;
+                if proxy_applied && mode == ApplyMode::SystemProxy {
+                    self.settle_stuck_proxy();
+                }
                 self.set_status_text(match mode {
                     _ if !proxy_applied => gettext(
                         "Could not change the system proxy. The local connection is still available.",
@@ -1454,6 +1462,14 @@ impl ConnectionManager {
                 }
             }
         }
+    }
+
+    /// Following the advice of `stuck_proxy_message` would do harm by now.
+    fn settle_stuck_proxy(&self) {
+        let mut warning = self.imp().startup_warning.borrow_mut();
+        warning.take_if(|(id, _)| *id == STUCK_PROXY_NOTE);
+        drop(warning);
+        self.emit_by_name::<()>("settled", &[&STUCK_PROXY_NOTE]);
     }
 
     fn holds(&self, candidate: &Candidate) -> bool {
@@ -2018,7 +2034,7 @@ fn direct_traffic_message() -> String {
     gettext("Trying to connect again. Until then, sites open without the protected connection.")
 }
 
-pub fn stuck_proxy_message() -> String {
+fn stuck_proxy_message() -> String {
     gettext(
         "The system proxy could not be turned off, so sites may not open. Turn it off in the network settings of your system.",
     )
