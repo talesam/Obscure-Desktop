@@ -84,6 +84,7 @@ fn in_own_home<F: Future<Output = ()>>(name: &str, scenario: impl FnOnce(Fixture
             format!("{}:/usr/bin:/bin", home.join("bin").display()),
         )
         .env("GSETTINGS_BACKEND", "memory")
+        .env("OBSCURE_PKEXEC", "false")
         // The network of this computer has no say in a test.
         .env("GIO_USE_NETWORK_MONITOR", "base")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
@@ -501,6 +502,51 @@ fn settled_login_ignores_network() {
 }
 
 #[test]
+fn own_tunnel_is_no_new_network() {
+    in_own_home("own_tunnel_is_no_new_network", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        until(5, || t.starts().len() == 1).await;
+        // Behind the back of the session: a real tunnel needs privileges.
+        m.imp().profiles.borrow_mut().apply_mode = ApplyMode::Tunnel;
+        change_network(&m);
+        m.imp().profiles.borrow_mut().apply_mode = ApplyMode::LocalOnly;
+        pause(700).await;
+        assert_eq!(t.starts().len(), 1);
+        m.disconnect();
+        until(5, || idle(&m)).await;
+    });
+}
+
+#[test]
+fn internal_ports_held_until_engine_listens() {
+    in_own_home("internal_ports_held_until_engine_listens", async |t| {
+        let m = t.manager(&[1001]);
+        t.mark("stuck", true);
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        let config = std::fs::read(paths::runtime_config_file()).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        let mut ports = vec![config["api"]["listen"].as_str().unwrap().to_owned()];
+        for inbound in config["inbounds"].as_array().unwrap() {
+            if inbound["tag"].as_str().unwrap().starts_with("probe") {
+                ports.push(format!("127.0.0.1:{}", inbound["port"]));
+            }
+        }
+        assert_eq!(ports.len(), 1 + TARGETS.len());
+        for port in ports {
+            // As a program does that does not ask to share the port.
+            let other = tokio::net::TcpSocket::new_v4().unwrap();
+            let taken = other.bind(port.parse().unwrap()).unwrap_err();
+            assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+        }
+        m.disconnect();
+        until(5, || idle(&m)).await;
+    });
+}
+
+#[test]
 fn network_respects_disconnect() {
     in_own_home("network_respects_disconnect", async |t| {
         let m = t.manager(&[1001]);
@@ -843,6 +889,25 @@ fn settings_changed_while_choosing_choose_again() {
         m.set_route_preset_from_ui("all");
         until(20, || !m.busy() && m.connected()).await;
         assert_eq!(m.selected_name(), ports[1].to_string());
+        m.shutdown();
+    });
+}
+
+#[test]
+fn removed_choice_is_not_the_one_in_use() {
+    in_own_home("removed_choice_is_not_the_one_in_use", async |t| {
+        let ([chosen], _bound) = free_ports().unwrap();
+        let ([live], _held) = live_servers();
+        let m = t.manager(&[chosen, live]);
+        t.server_answers(false);
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        m.remove_server(&server_id(&m, 0));
+        assert!(m.wanted());
+        t.server_answers(true);
+        until(10, || m.connected()).await;
+        assert_eq!(t.starts(), [live]);
         m.shutdown();
     });
 }

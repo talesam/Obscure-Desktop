@@ -121,13 +121,15 @@ mod tests {
 
     const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 
-    /// Accepts every request and counts the shortcuts registered.
+    /// Counts the requests for a shortcut and answers all with `response`.
     struct Portal {
         bound: Arc<AtomicU32>,
+        response: u32,
     }
 
     impl Portal {
         async fn answer(
+            response: u32,
             header: &Header<'_>,
             connection: &zbus::Connection,
             options: &HashMap<String, OwnedValue>,
@@ -147,7 +149,7 @@ mod tests {
                     path.as_str(),
                     "org.freedesktop.portal.Request",
                     "Response",
-                    &(0u32, results),
+                    &(response, results),
                 )
                 .await
                 .unwrap();
@@ -169,7 +171,7 @@ mod tests {
             let token: String = token.try_into().unwrap();
             let session = format!("{DESKTOP}/session/{sender}/{token}");
             let results = HashMap::from([("session_handle", Value::from(session))]);
-            Self::answer(&header, connection, &options, results).await
+            Self::answer(0, &header, connection, &options, results).await
         }
 
         async fn bind_shortcuts(
@@ -184,7 +186,7 @@ mod tests {
             assert_eq!(shortcuts[0].0, SHORTCUT_ID);
             let none = Vec::<(String, HashMap<String, Value<'_>>)>::new();
             let results = HashMap::from([("shortcuts", Value::from(none))]);
-            let handle = Self::answer(&header, connection, &options, results).await;
+            let handle = Self::answer(self.response, &header, connection, &options, results).await;
             self.bound.fetch_add(1, Ordering::SeqCst);
             handle
         }
@@ -204,9 +206,10 @@ mod tests {
         }
     }
 
-    async fn portal(bound: &Arc<AtomicU32>) -> zbus::Connection {
+    async fn portal(bound: &Arc<AtomicU32>, response: u32) -> zbus::Connection {
         let portal = Portal {
             bound: bound.clone(),
+            response,
         };
         zbus::connection::Builder::session()
             .unwrap()
@@ -297,7 +300,7 @@ mod tests {
         let (_stop, stopped) = tokio::sync::oneshot::channel();
         assert!(!run(tx, stopped).await.unwrap().registered);
 
-        let first = portal(&bound).await;
+        let first = portal(&bound, 0).await;
         let (tx, rx) = async_channel::unbounded();
         let (_stop, stopped) = tokio::sync::oneshot::channel();
         let session = tokio::spawn(run(tx, stopped));
@@ -307,7 +310,7 @@ mod tests {
         rx.recv().await.unwrap();
 
         first.close().await.unwrap();
-        let second = portal(&bound).await;
+        let second = portal(&bound, 0).await;
         until(|| count() == 2).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         press(&second).await;
@@ -316,5 +319,19 @@ mod tests {
         // Gone for good.
         second.close().await.unwrap();
         assert!(session.await.unwrap().unwrap().registered);
+
+        // The person refuses it after a restart: not asked again.
+        let third = portal(&bound, 0).await;
+        let (tx, _rx) = async_channel::unbounded();
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let session = tokio::spawn(run(tx, stopped));
+        until(|| count() == 3).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        third.close().await.unwrap();
+        let _refusing = portal(&bound, 1).await;
+        let failure = session.await.unwrap().unwrap();
+        assert!(failure.registered);
+        assert!(matches!(failure.error, ashpd::Error::Response(_)));
+        assert_eq!(count(), 4);
     }
 }
