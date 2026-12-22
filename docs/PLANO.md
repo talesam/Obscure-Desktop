@@ -191,7 +191,7 @@ Suporte de protocolos (fase 1): **VLESS** (raw/ws/grpc/xhttp/httpupgrade; tls/re
 ### 3.8 Latência
 - Teste rápido: TCP handshake até `host:port` (ms), colorido verde < 150, amarelo < 400, vermelho acima; sem tocar no Xray.
 - Teste real (opcional, "Testar conexão"): sobe instância temporária do Xray com inbound socks em porta aleatória e faz `HEAD https://www.gstatic.com/generate_204` via `reqwest::Proxy`.
-- "Testar todos" com concorrência limitada (8; 64 no Automático, que para 500 ms depois da primeira resposta), ordenação por resultado, "Auto: melhor servidor" como perfil virtual.
+- "Testar todos" com concorrência limitada (8; 64 no Automático, que para 500 ms depois da primeira resposta e pergunta a até 3 servidores, do ping mais rápido ao mais lento), ordenação por resultado, "Auto: melhor servidor" como perfil virtual.
 
 ### 3.9 Tray, autostart, notificações
 - Tray via `ksni` (SNI), **opcional** e desligado se não houver host SNI (GNOME sem extensão). Ícone espelha estado; menu: Conectar/Desconectar, trocar servidor, Sair.
@@ -325,7 +325,10 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
   compila e testa sem rede depois do `prepare()`.
 - **Pendente de teste manual:** túnel real com senha, proxy em sessões reais do KDE e do GNOME,
   portais reais (atalho global, QR pela tela, autostart) e o pacote com `makepkg` em chroot limpo.
-- **Pendente:** 32 strings só em inglês e pt_BR; faltam nos outros 27 catálogos.
+- **Pendente:** 35 mensagens novas ou alteradas só em inglês e pt_BR; faltam nos outros 27 catálogos.
+- **Pendente (antes do Flatpak):** `gio::Settings` é usado em threads auxiliares, e o backend keyfile do
+  GLib, usado sem dconf, não suporta isso: o app pode fechar ou deixar o proxy ligado. A parte do GNOME
+  deve ir para o contexto principal.
 - **Limite conhecido:** trocar a porta local em Preferências não confere uma configuração
   personalizada já salva; se ela escuta em outra porta, a conexão falha por tempo esgotado.
 - **Limite conhecido:** com texto 1,5× em 360 px, o aviso no topo do editor do motor perde a última
@@ -333,11 +336,20 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
 
 ### Conexão só com servidor que responde (2026-12-22)
 - Em todos os modos, "Conectado" e o proxy do sistema só vêm depois que um servidor TLS público
-  responde através do servidor escolhido (até 15 s). A sonda usa inbounds locais próprios
+  responde através do servidor escolhido (até 15 s). Só o primeiro byte de uma resposta TLS conta: um
+  servidor Trojan entrega um cliente desconhecido a uma página web comum. A sonda usa inbounds locais próprios
   (`ConfigOptions::probe_ports`), e a primeira regra de roteamento os manda ao servidor, qualquer
   que seja o preset. Não aparece em "Conexões ao vivo".
-- "Conectar ao iniciar" continua tentando, com a espera de `RestartPolicy`, enquanto a rede não
-  responde.
+- Um dos dois alvos da sonda é um endereço, o outro um nome resolvido pelo servidor: redes que bloqueiam
+  servidores DNS públicos ou servidores só com IPv6 ainda respondem.
+- "Conectar ao iniciar" tenta de novo com a espera de `RestartPolicy` e recomeça uma vez quando a
+  primeira rede aparece, refazendo a escolha do Automático. Qualquer ação da pessoa encerra isso.
+- **Queda do motor no proxy do sistema (decisão de 2026-12-22):** o proxy fica durante a primeira
+  tentativa de religar. Sem resposta, os ajustes da pessoa voltam, a janela avisa que os sites abrem
+  fora da conexão, e o proxy é ligado de novo se outra tentativa funcionar.
+- As portas internas são escolhidas logo antes de cada início do motor.
+- As estatísticas só são pedidas com a janela visível. Medido com o motor real, conectado e parado:
+  janela escondida, app de 7,4 para 0,8 despertares por segundo e motor de 15,2 para 0.
 - `Wish`, em `connection.rs`, guarda o último pedido do usuário e é o único que decide o que vem
   depois do fim de uma sessão.
 - Um JSON personalizado não passa pela sonda local: no túnel os alvos são sondados direto pela

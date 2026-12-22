@@ -96,7 +96,7 @@ Useful extras:
 
 ## How it works
 
-```
+```text
 obscure (GTK4/libadwaita, unprivileged)
   └─ obscure-core (Rust library, no GTK)
        ├─ downloads and verifies Xray-core        ~/.local/share/obscure/core/
