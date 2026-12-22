@@ -114,7 +114,7 @@ mod imp {
 
         #[template_callback]
         fn on_test_all_clicked(&self, _b: &gtk::Button) {
-            self.obj().manager().test_all_latency(|_| {});
+            self.obj().manager().test_all_latency();
         }
 
         #[template_callback]

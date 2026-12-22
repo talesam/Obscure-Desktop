@@ -13,6 +13,7 @@ use gtk::{gio, glib::clone};
 use obscure_core::access::{AccessEvent, parse_access_line};
 use obscure_core::config::{ConfigOptions, build};
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
+use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
 use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
@@ -24,14 +25,19 @@ use obscure_core::{Error, paths};
 use crate::humanize::error_message;
 use crate::list_model;
 use crate::runtime::runtime;
-use crate::server_object::{LATENCY_FAILED, LATENCY_TESTING, ServerObject};
+use crate::server_object::{LATENCY_FAILED, LATENCY_TESTING, LATENCY_UNKNOWN, ServerObject};
 use crate::subscription_object::SubscriptionObject;
 
 const MAX_LOG_LINES: usize = 500;
 const MAX_ACCESS_EVENTS: usize = 1000;
 
-/// Callback receiving the id of the fastest server, if any.
-type LatencyDone = Box<dyn FnOnce(Option<String>)>;
+/// How many servers "Test all" tries at a time, and Automatic, which must
+/// reach a live server soon even behind many that are off.
+const TESTS_AT_ONCE: usize = 8;
+const AUTOMATIC_TESTS_AT_ONCE: usize = 64;
+
+/// How long Automatic waits for a faster server after the first answer.
+const AUTOMATIC_GRACE: Duration = Duration::from_millis(500);
 
 /// Boxed access event so it can travel through a GLib signal.
 #[derive(Clone, Debug, glib::Boxed)]
@@ -133,11 +139,8 @@ mod imp {
         /// Incremented per connection attempt; events from an older session
         /// are ignored so a slow shutdown cannot clobber the new one.
         pub session: Cell<u64>,
-        /// Identifies the current "connect to the fastest server" attempt;
-        /// `disconnect()` bumps it so a pending result is ignored.
-        pub auto_attempt: Cell<u64>,
-        /// Callers waiting for the latency test that is already running.
-        pub latency_waiters: RefCell<Vec<super::LatencyDone>>,
+        /// The running latency test.
+        pub latency_test: RefCell<Option<tokio::task::AbortHandle>>,
         /// Shown once by the first window (e.g. unreadable profiles file).
         pub startup_warning: RefCell<Option<String>>,
     }
@@ -168,8 +171,7 @@ mod imp {
                 cmd_tx: RefCell::new(None),
                 last_error: RefCell::new(None),
                 session: Cell::new(0),
-                auto_attempt: Cell::new(0),
-                latency_waiters: RefCell::new(Vec::new()),
+                latency_test: RefCell::new(None),
                 startup_warning: RefCell::new(None),
             }
         }
@@ -568,75 +570,74 @@ impl ConnectionManager {
 
     // -- latency --------------------------------------------------------------
 
-    /// TCP-pings every server; results land in the list model. `done` gets
-    /// the id of the fastest server, if any.
-    pub fn test_all_latency(&self, done: impl FnOnce(Option<String>) + 'static) {
-        if self.testing() {
-            // Join the running test instead of dropping `done`.
-            self.imp().latency_waiters.borrow_mut().push(Box::new(done));
-            return;
-        }
-        let entries: Vec<(String, Server)> = self
+    /// TCP-pings every server; each result lands in the list model as it
+    /// arrives.
+    pub fn test_all_latency(&self) {
+        self.test_latency(TESTS_AT_ONCE, None, |_| {});
+    }
+
+    /// Replaces a test already running. `done` gets the id of the fastest
+    /// server, if any, unless the test is stopped.
+    fn test_latency(
+        &self,
+        at_once: usize,
+        stop_after: Option<Duration>,
+        done: impl FnOnce(Option<String>) + 'static,
+    ) {
+        self.stop_latency_test();
+        let objects: Vec<ServerObject> = self.servers().iter().flatten().collect();
+        let servers: Vec<Server> = self
             .imp()
             .profiles
             .borrow()
             .servers
             .iter()
-            .map(|e| (e.id.clone(), e.server.clone()))
+            .map(|e| e.server.clone())
             .collect();
-        if entries.is_empty() {
-            done(None);
-            return;
+        for object in &objects {
+            object.set_latency_ms(LATENCY_TESTING);
         }
         self.set_testing(true);
-        for (id, _) in &entries {
-            self.set_latency(id, LATENCY_TESTING);
-        }
-        let servers: Vec<Server> = entries.iter().map(|(_, s)| s.clone()).collect();
+        let (tx, rx) = async_channel::unbounded();
         let task = runtime().spawn(async move {
-            obscure_core::latency::tcp_ping_all(&servers, 8, Duration::from_secs(4)).await
+            let timeout = Duration::from_secs(4);
+            tcp_ping_all(&servers, at_once, timeout, stop_after, |i, result| {
+                let _ = tx.send_blocking((i, result.ok()));
+            })
+            .await
         });
+        let id = task.id();
+        self.imp().latency_test.replace(Some(task.abort_handle()));
         glib::spawn_future_local(clone!(
             #[weak(rename_to = this)]
             self,
             async move {
-                let results = task.await.unwrap_or_default();
-                let mut results = results.into_iter();
-                let mut best: Option<(u32, String)> = None;
-                for (id, _) in &entries {
-                    // A missing result (the task failed) counts as a failure,
-                    // so no row is left showing "testing".
-                    let ms = match results.next() {
-                        Some(Ok(ms)) => {
-                            if best.as_ref().is_none_or(|(b, _)| ms < *b) {
-                                best = Some((ms, id.clone()));
-                            }
-                            ms as i32
-                        }
-                        _ => LATENCY_FAILED,
-                    };
-                    this.set_latency(id, ms);
+                while let Ok((i, ms)) = rx.recv().await {
+                    let ms = ms.map_or(LATENCY_FAILED, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
+                    objects[i].set_latency_ms(ms);
                 }
-                this.set_testing(false);
-                let best = best.map(|(_, id)| id);
-                let waiters = this.imp().latency_waiters.take();
-                done(best.clone());
-                for w in waiters {
-                    w(best.clone());
+                let fastest = task.await.ok().flatten();
+                let current = this.imp().latency_test.borrow().as_ref().map(|t| t.id());
+                if current != Some(id) {
+                    return;
                 }
+                this.stop_latency_test();
+                done(fastest.map(|i| objects[i].id()));
             }
         ));
     }
 
-    fn set_latency(&self, id: &str, ms: i32) {
-        let store = &self.imp().servers;
-        for i in 0..store.n_items() {
-            if let Some(obj) = store.item(i).and_downcast::<ServerObject>()
-                && obj.id() == id
-            {
-                obj.set_latency_ms(ms);
+    /// Servers without a result go back to showing none.
+    fn stop_latency_test(&self) {
+        if let Some(test) = self.imp().latency_test.take() {
+            test.abort();
+        }
+        for object in self.servers().iter::<ServerObject>().flatten() {
+            if object.latency_ms() == LATENCY_TESTING {
+                object.set_latency_ms(LATENCY_UNKNOWN);
             }
         }
+        self.set_testing(false);
     }
 
     pub fn set_auto_select_from_ui(&self, auto: bool) {
@@ -742,19 +743,24 @@ impl ConnectionManager {
     }
 
     pub fn select_server(&self, id: &str) {
+        if self.select(id) && (self.connected() || self.busy()) {
+            // Switching server while connected: reconnect to the new one.
+            self.reconnect();
+        }
+    }
+
+    /// Returns `false` when `id` no longer exists or was selected already.
+    fn select(&self, id: &str) -> bool {
         {
             let mut p = self.imp().profiles.borrow_mut();
             if p.get(id).is_none() || p.selected.as_deref() == Some(id) {
-                return;
+                return false;
             }
             p.selected = Some(id.to_owned());
         }
         self.save_profiles();
         self.sync_from_profiles();
-        if self.connected() || self.busy() {
-            // Switching server while connected: reconnect to the new one.
-            self.reconnect();
-        }
+        true
     }
 
     pub fn set_apply_mode_from_ui(&self, mode: &str) {
@@ -897,28 +903,22 @@ impl ConnectionManager {
         {
             // Pick the fastest server first, then connect to it.
             self.set_busy(true);
-            let attempt = self.imp().auto_attempt.get() + 1;
-            self.imp().auto_attempt.set(attempt);
             self.set_status_text(gettext("Finding the fastest server…"));
-            self.test_all_latency(clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |best| {
-                    if this.imp().auto_attempt.get() != attempt {
-                        // Cancelled (or superseded) while testing.
-                        return;
+            self.test_latency(
+                AUTOMATIC_TESTS_AT_ONCE,
+                Some(AUTOMATIC_GRACE),
+                clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |fastest| {
+                        this.set_busy(false);
+                        if let Some(id) = fastest {
+                            this.select(&id);
+                        }
+                        this.connect_selected();
                     }
-                    this.set_busy(false);
-                    if let Some(id) = best {
-                        let mut p = this.imp().profiles.borrow_mut();
-                        p.selected = Some(id);
-                        drop(p);
-                        this.save_profiles();
-                        this.sync_from_profiles();
-                    }
-                    this.connect_selected();
-                }
-            ));
+                ),
+            );
             return;
         }
         self.connect_selected();
@@ -1000,10 +1000,8 @@ impl ConnectionManager {
     pub fn disconnect(&self) {
         let tx = self.imp().cmd_tx.borrow().clone();
         if tx.is_none() && self.busy() {
-            // Still choosing the fastest server: abort that instead. The
-            // test may keep running; its result is ignored.
-            let imp = self.imp();
-            imp.auto_attempt.set(imp.auto_attempt.get() + 1);
+            // Still choosing the fastest server.
+            self.stop_latency_test();
             self.set_busy(false);
             self.set_status_text(gettext("Disconnected"));
             return;
@@ -1343,7 +1341,7 @@ async fn setup_session(
         })
         .await?;
 
-    let api_port = obscure_core::latency::free_port().await?;
+    let [api_port] = free_ports()?;
     let tunnel = params.apply_mode == ApplyMode::Tunnel;
     let cfg = match &params.config_override {
         Some(raw) => {
@@ -1536,3 +1534,6 @@ fn load_problem_message(problem: LoadProblem) -> String {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;

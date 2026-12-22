@@ -1,0 +1,215 @@
+//! The connection from the window's side, against a core that only pretends.
+
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use obscure_core::links::parse_link;
+
+use super::*;
+
+/// Stands for Xray: listens on every inbound of the configuration. The probe
+/// inbounds answer while the file `server-answers` exists next to it.
+const FAKE_CORE: &str = r#"#!/bin/bash
+[ "$2" = -test ] && exit 0
+exec -a "$0" python3 -c '
+import json, os, signal, socket, sys, threading
+signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+home = os.path.dirname(sys.argv[2])
+config = json.load(open(sys.argv[1]))
+with open(home + "/starts", "a") as starts:
+    starts.write("%s\n" % config["outbounds"][0]["settings"]["port"])
+def greet(conn):
+    if conn.recv(1) and os.path.exists(home + "/server-answers"):
+        conn.sendall(b"x")
+    else:
+        conn.recv(1 << 16) and conn.recv(1)
+def serve(inbound):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", inbound["port"]))
+    s.listen(64)
+    while True:
+        conn = s.accept()[0]
+        if inbound["tag"].startswith("probe"):
+            threading.Thread(target=greet, args=(conn,), daemon=True).start()
+threads = [threading.Thread(target=serve, args=(i,)) for i in config["inbounds"]]
+[t.start() for t in threads]
+[t.join() for t in threads]
+' "$3" "$0"
+"#;
+
+/// Runs `scenario` as the test `name` in a process of its own: the paths of
+/// the app come from the environment.
+fn in_own_home<F: Future<Output = ()>>(name: &str, scenario: impl FnOnce(Fixture) -> F) {
+    if let Some(home) = std::env::var_os("OBSCURE_TEST_HOME") {
+        let context = glib::MainContext::default();
+        context.block_on(scenario(Fixture { home: home.into() }));
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("obscure-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(home.join("data/obscure/core")).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("connection::tests::{name}")])
+        .arg("--nocapture")
+        .env("OBSCURE_TEST_HOME", &home)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("GSETTINGS_BACKEND", "memory")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .status()
+        .unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(status.success());
+}
+
+struct Fixture {
+    home: PathBuf,
+}
+
+impl Fixture {
+    /// A manager with a server for each of `ports`, the first one selected.
+    fn manager(&self, ports: &[u16]) -> ConnectionManager {
+        use std::os::unix::fs::PermissionsExt;
+        let core = self.core();
+        for (file, text) in [
+            ("xray", FAKE_CORE),
+            ("geoip.dat", ""),
+            ("geosite.dat", ""),
+            ("VERSION", "v99.1.1\n"),
+            // Fresh, so nothing is looked up on the internet.
+            ("core-checked", ""),
+            ("geo-updated", ""),
+        ] {
+            std::fs::write(core.join(file), text).unwrap();
+        }
+        std::fs::set_permissions(core.join("xray"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        self.server_answers(true);
+
+        let [local_port] = free_ports().unwrap();
+        let mut profiles = Profiles::default();
+        profiles.apply_mode = ApplyMode::LocalOnly;
+        profiles.local_port = local_port;
+        profiles.add_servers(ports.iter().map(|port| {
+            let id = "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c";
+            parse_link(&format!(
+                "vless://{id}@127.0.0.1:{port}?security=none#{port}"
+            ))
+            .unwrap()
+        }));
+        profiles.save(&paths::profiles_file()).unwrap();
+        ConnectionManager::new()
+    }
+
+    fn core(&self) -> PathBuf {
+        self.home.join("data/obscure/core")
+    }
+
+    fn server_answers(&self, answers: bool) {
+        let mark = self.core().join("server-answers");
+        if answers {
+            std::fs::write(mark, "").unwrap();
+        } else {
+            std::fs::remove_file(mark).unwrap();
+        }
+    }
+
+    /// The server port each core was started for, in order.
+    fn starts(&self) -> Vec<u16> {
+        std::fs::read_to_string(self.core().join("starts"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect()
+    }
+}
+
+/// Turns the main loop until `met`.
+#[track_caller]
+fn until(seconds: u64, met: impl Fn() -> bool) -> impl Future<Output = ()> {
+    let caller = std::panic::Location::caller();
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    async move {
+        while !met() {
+            assert!(Instant::now() < deadline, "too late, waited at {caller}");
+            glib::timeout_future(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+async fn pause(ms: u64) {
+    glib::timeout_future(Duration::from_millis(ms)).await;
+}
+
+fn idle(m: &ConnectionManager) -> bool {
+    !m.busy() && !m.connected()
+}
+
+#[test]
+fn automatic_finds_server_behind_dead_ones() {
+    in_own_home("automatic_finds_server_behind_dead_ones", async |t| {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        let (silent, _held) = silent_listener();
+        let mut ports: Vec<u16> = vec![live_port];
+        ports.splice(0..0, [silent]);
+        let m = t.manager(&ports);
+        m.set_auto_select_from_ui(true);
+        let start = Instant::now();
+        m.connect();
+        until(10, || m.connected()).await;
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(t.starts(), [live_port]);
+        assert!(!m.testing());
+        m.shutdown();
+    });
+}
+
+#[test]
+fn cancelled_search_never_connects() {
+    in_own_home("cancelled_search_never_connects", async |t| {
+        let (silent, _held) = silent_listener();
+        let m = t.manager(&[silent, 1]);
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        pause(100).await;
+        m.disconnect();
+        assert!(idle(&m) && !m.testing());
+        pause(1000).await;
+        assert!(idle(&m));
+        assert!(t.starts().is_empty());
+    });
+}
+
+#[test]
+fn first_results_shown_early() {
+    in_own_home("first_results_shown_early", async |t| {
+        let (silent, _held) = silent_listener();
+        let m = t.manager(&[silent, 1]);
+        m.test_all_latency();
+        let row = |i| m.servers().item(i).and_downcast::<ServerObject>().unwrap();
+        until(2, || row(1).latency_ms() == LATENCY_FAILED).await;
+        assert_eq!(row(0).latency_ms(), LATENCY_TESTING);
+        until(6, || !m.testing()).await;
+        assert_eq!(row(0).latency_ms(), LATENCY_FAILED);
+    });
+}
+
+/// A port whose connections stay unanswered, while the second value lives.
+fn silent_listener() -> (u16, impl Sized) {
+    let (listener, addr) = runtime().block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    });
+    let mut queued = Vec::new();
+    while let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+        queued.push(stream);
+    }
+    (addr.port(), (listener, queued))
+}

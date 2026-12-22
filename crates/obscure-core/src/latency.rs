@@ -37,42 +37,67 @@ pub async fn tcp_ping(host: &str, port: u16, timeout: Duration) -> Result<u32> {
     }
 }
 
-/// Picks a free TCP port on localhost.
+/// Picks `N` different free TCP ports on localhost.
 ///
 /// # Errors
 ///
 /// [`Error::Latency`] when no local port can be bound.
-pub async fn free_port() -> Result<u16> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| Error::Latency(e.to_string()))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| Error::Latency(e.to_string()))?
-        .port();
-    Ok(port)
+pub fn free_ports<const N: usize>() -> Result<[u16; N]> {
+    let mut held = Vec::with_capacity(N);
+    let mut ports = [0; N];
+    for port in &mut ports {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| Error::Latency(e.to_string()))?;
+        *port = listener
+            .local_addr()
+            .map_err(|e| Error::Latency(e.to_string()))?
+            .port();
+        held.push(listener);
+    }
+    Ok(ports)
 }
 
-/// Runs `tcp_ping` for many servers with bounded concurrency. Results are
-/// returned in input order.
+/// Runs [`tcp_ping`] for many servers with bounded concurrency, handing each
+/// result to `publish` with the server's index as soon as it arrives. Returns
+/// the index of the fastest server. With `stop_after`, the test ends that
+/// long after the first server that answered.
 pub async fn tcp_ping_all(
     servers: &[Server],
     concurrency: usize,
     timeout: Duration,
-) -> Vec<Result<u32>> {
+    stop_after: Option<Duration>,
+    mut publish: impl FnMut(usize, Result<u32>),
+) -> Option<usize> {
     use futures_util::StreamExt;
-    use futures_util::future::BoxFuture;
-    let futures: Vec<BoxFuture<'static, Result<u32>>> = servers
+    let pings: Vec<_> = servers
         .iter()
-        .map(|server| {
+        .enumerate()
+        .map(|(i, server)| {
             let (host, port) = (server.address.clone(), server.port);
-            Box::pin(async move { tcp_ping(&host, port, timeout).await }) as BoxFuture<'static, _>
+            async move { (i, tcp_ping(&host, port, timeout).await) }
         })
         .collect();
-    futures_util::stream::iter(futures)
-        .buffered(concurrency.max(1))
-        .collect()
-        .await
+    let mut results = futures_util::stream::iter(pings).buffer_unordered(concurrency.max(1));
+    let mut fastest: Option<(u32, usize)> = None;
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match deadline {
+            Some(at) => tokio::time::timeout_at(at, results.next())
+                .await
+                .unwrap_or(None),
+            None => results.next().await,
+        };
+        let Some((i, result)) = next else {
+            return fastest.map(|(_, i)| i);
+        };
+        if let Ok(ms) = result {
+            fastest = Some(fastest.map_or((ms, i), |best| best.min((ms, i))));
+            if deadline.is_none() {
+                deadline = stop_after.map(|wait| tokio::time::Instant::now() + wait);
+            }
+        }
+        publish(i, result);
+    }
 }
 
 #[cfg(test)]
@@ -102,21 +127,69 @@ mod tests {
         assert!(matches!(err, Error::Latency(_)));
     }
 
-    #[tokio::test]
-    async fn ping_all_keeps_order() {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = l.local_addr().unwrap().port();
-        let ok = crate::links::parse_link(&format!(
-            "vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@127.0.0.1:{port}?security=none#ok"
+    fn server(port: u16) -> Server {
+        crate::links::parse_link(&format!(
+            "vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@127.0.0.1:{port}?security=none#s"
         ))
-        .unwrap();
-        let bad = crate::links::parse_link(
-            "vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@127.0.0.1:1?security=none#bad",
+        .unwrap()
+    }
+
+    /// Fills the queue of a listener that never accepts: from then on a
+    /// connection hangs, like one to a server that is off.
+    async fn silent_port() -> (u16, tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(stream) = tokio::time::timeout(
+            Duration::from_millis(100),
+            tokio::net::TcpStream::connect(addr),
         )
-        .unwrap();
-        let r = tcp_ping_all(&[bad.clone(), ok, bad], 8, Duration::from_millis(500)).await;
-        assert!(r[0].is_err());
-        assert!(r[1].is_ok());
-        assert!(r[2].is_err());
+        .await
+        {
+            queued.push(stream.unwrap());
+        }
+        (addr.port(), listener, queued)
+    }
+
+    #[tokio::test]
+    async fn results_published_as_they_arrive() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        let (silent, _listener, _queued) = silent_port().await;
+        let servers = [server(silent), server(live_port), server(1)];
+        let start = Instant::now();
+        let mut seen = Vec::new();
+        let fastest = tcp_ping_all(&servers, 8, Duration::from_secs(1), None, |i, r| {
+            seen.push((i, r.is_ok(), start.elapsed()));
+        })
+        .await;
+        assert_eq!(fastest, Some(1));
+        assert_eq!(seen.len(), 3);
+        for (i, ok, at) in seen {
+            assert_eq!(ok, i == 1);
+            assert_eq!(at < Duration::from_millis(900), i != 0, "#{i} after {at:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_after_first_answer() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        let (silent, _listener, _queued) = silent_port().await;
+        let mut servers = vec![server(silent); 20];
+        servers.push(server(live_port));
+        let start = Instant::now();
+        let fastest = tcp_ping_all(
+            &servers,
+            21,
+            Duration::from_secs(10),
+            Some(Duration::from_millis(100)),
+            |_, _| {},
+        )
+        .await;
+        assert_eq!(fastest, Some(20));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
