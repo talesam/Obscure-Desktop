@@ -54,6 +54,8 @@ enum UiEvent {
     Connected {
         first: bool,
     },
+    Starting,
+    AwaitingPermission,
     /// The core died and is being restarted (attempt number).
     Restarting(u32),
     Traffic(TrafficSample),
@@ -1084,6 +1086,10 @@ impl ConnectionManager {
                     format_bytes(sample.total.uplink + sample.total.downlink)
                 ));
             }
+            UiEvent::Starting => self.set_status_text(gettext("Connecting…")),
+            UiEvent::AwaitingPermission => {
+                self.set_status_text(gettext("Waiting for your permission…"));
+            }
             UiEvent::Connected { first } => {
                 self.set_progress_visible(false);
                 self.set_busy(false);
@@ -1414,7 +1420,7 @@ async fn setup_session(
             send(UiEvent::Log(format!(
                 "tunnel: capabilities {status:?}, requesting grant"
             )));
-            send(UiEvent::Progress(Progress::Resolving));
+            send(UiEvent::AwaitingPermission);
             match grant(&helper_path(), &xray).await? {
                 CapStatus::Granted => send(UiEvent::Log("tunnel: capabilities granted".into())),
                 other => {
@@ -1426,6 +1432,7 @@ async fn setup_session(
         }
     }
 
+    send(UiEvent::Starting);
     let core = supervisor.start(&cfg_path, params.local_port).await?;
 
     if tunnel {
