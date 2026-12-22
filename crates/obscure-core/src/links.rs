@@ -378,8 +378,13 @@ fn parse_url_like(link: &str) -> Result<Parsed> {
         .host_str()
         .ok_or_else(|| Error::MalformedLink("missing host".into()))?
         .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
+        .trim_end_matches(']');
+    // The url crate percent-encodes the hosts of schemes it does not know.
+    let host = if host.contains('%') {
+        parse_host(host)?
+    } else {
+        host.to_owned()
+    };
     let port = url
         .port()
         .ok_or_else(|| Error::MalformedLink("missing port".into()))?;
@@ -441,6 +446,22 @@ fn decode(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
+fn parse_host(host: &str) -> Result<String> {
+    url::Host::parse(host)
+        .map(|h| h.to_string())
+        .map_err(|e| Error::MalformedLink(format!("invalid host name: {e}")))
+}
+
+/// The form sent in DNS queries and TLS: an internationalized name in
+/// Punycode, an ASCII one as written.
+fn ascii_host(host: String) -> Result<String> {
+    if host.is_ascii() {
+        Ok(host)
+    } else {
+        parse_host(&host)
+    }
+}
+
 fn encode(s: &str) -> String {
     utf8_percent_encode(s, ENCODE_SET).to_string()
 }
@@ -500,7 +521,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
     Ok(match kind.to_ascii_lowercase().as_str() {
         "none" | "" => Security::None,
         "tls" | "xtls" => Security::Tls {
-            sni: opt(q, "sni"),
+            sni: opt(q, "sni").map(ascii_host).transpose()?,
             alpn: opt(q, "alpn").map(|a| split_list(&a)).unwrap_or_default(),
             fingerprint: opt(q, "fp"),
             allow_insecure: is_truthy(
@@ -512,7 +533,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
             verify_peer_cert_by_name: opt(q, "vcn"),
         },
         "reality" => Security::Reality {
-            sni: opt(q, "sni"),
+            sni: opt(q, "sni").map(ascii_host).transpose()?,
             fingerprint: opt(q, "fp"),
             public_key: opt(q, "pbk")
                 .ok_or_else(|| Error::MalformedLink("reality link without `pbk`".into()))?,
@@ -793,6 +814,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
             "vmess json without `add` or `id`".into(),
         ));
     };
+    let address = ascii_host(address)?;
     let port = value_to_u32(&j.port)
         .and_then(|p| u16::try_from(p).ok())
         .ok_or_else(|| Error::MalformedLink("vmess json without valid port".into()))?;
@@ -825,7 +847,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
     };
     let security = match j.tls.trim().to_ascii_lowercase().as_str() {
         "tls" | "xtls" => Security::Tls {
-            sni: non_empty(&j.sni),
+            sni: non_empty(&j.sni).map(ascii_host).transpose()?,
             alpn: split_list(&j.alpn),
             fingerprint: non_empty(&j.fp),
             allow_insecure: is_truthy(Some(&j.allow_insecure)),
@@ -1799,5 +1821,30 @@ mod tests {
         assert_eq!(decode_base64_lenient("aGVsbG8").unwrap(), b"hello");
         assert_eq!(decode_base64_lenient("-_8").unwrap(), vec![0xfb, 0xff]);
         assert!(decode_base64_lenient("@@@").is_none());
+    }
+
+    #[test]
+    fn internationalized_names_become_ascii() {
+        let s = parse_link(&format!(
+            "vless://{UUID}@münchen.example:443?security=tls&sni=b%C3%BCcher.example#I"
+        ))
+        .unwrap();
+        assert_eq!(s.address, "xn--mnchen-3ya.example");
+        assert!(matches!(&s.security, Security::Tls { sni, .. }
+            if sni.as_deref() == Some("xn--bcher-kva.example")));
+        assert_eq!(parse_link(&to_link(&s)).unwrap(), s);
+
+        let s = vmess(&format!(
+            r#"{{"add":"münchen.example","port":443,"id":"{UUID}","tls":"tls","sni":"bücher.example"}}"#
+        ))
+        .unwrap();
+        assert_eq!(s.address, "xn--mnchen-3ya.example");
+        assert!(matches!(&s.security, Security::Tls { sni, .. }
+            if sni.as_deref() == Some("xn--bcher-kva.example")));
+
+        // ASCII names keep their spelling; an encoded separator is no host.
+        let s = parse_link(&format!("vless://{UUID}@My_Host.example:443")).unwrap();
+        assert_eq!(s.address, "My_Host.example");
+        assert!(parse_link(&format!("vless://{UUID}@a%2Fb.example:443")).is_err());
     }
 }

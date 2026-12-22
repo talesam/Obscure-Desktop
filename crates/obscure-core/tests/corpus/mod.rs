@@ -71,6 +71,9 @@ pub fn links() -> Vec<String> {
             "vless://{UUID}@i.example:443?security=tls&sni=i.example&allowInsecure=1#Insecure"
         ),
         format!("vless://{UUID}@raw.example:443?type=raw&security=none"),
+        format!(
+            "vless://{UUID}@münchen.example:443?security=tls&sni=b%C3%BCcher.example#IDN"
+        ),
         // VMess (JSON, with the type quirks of real generators)
         vmess_json(&format!(
             r#"{{"v":"2","ps":"VMess WS","add":"vm.example.com","port":"443","id":"{UUID}","aid":"0","scy":"auto","net":"ws","type":"none","host":"vm.example.com","path":"/ws","tls":"tls","sni":"vm.example.com","alpn":"","fp":"chrome"}}"#
