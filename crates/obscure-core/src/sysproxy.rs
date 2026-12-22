@@ -102,9 +102,10 @@ impl GnomeBackup {
                 now.http_enabled = self.http_enabled;
             }
         }
-        if unchanged(&now.ignore_hosts, &ours.ignore_hosts, &self.ignore_hosts) {
-            now.ignore_hosts.clone_from(&self.ignore_hosts);
-        }
+        let added = added_hosts(now.ignore_hosts.iter().map(String::as_str), |host| {
+            self.ignore_hosts.iter().any(|old| old == host)
+        });
+        now.ignore_hosts = [self.ignore_hosts.clone(), added].concat();
         if !keep_mode && now.mode == ours.mode {
             now.mode.clone_from(&self.mode);
         }
@@ -167,18 +168,34 @@ impl KdeBackup {
                 now.clone_from(back);
             }
         }
-        if unchanged(
-            &kde_parts(&now.no_proxy_for),
-            &kde_parts(&ours.no_proxy_for),
-            &kde_parts(&self.no_proxy_for),
-        ) {
-            now.no_proxy_for.clone_from(&self.no_proxy_for);
-        }
+        let old = self.no_proxy_for.as_deref().unwrap_or_default();
+        let added = added_hosts(
+            kde_hosts(now.no_proxy_for.as_deref().unwrap_or_default()),
+            |host| kde_hosts(old).any(|old| old == host),
+        );
+        now.no_proxy_for = if added.is_empty() {
+            self.no_proxy_for.clone()
+        } else {
+            let old = kde_hosts(old).map(str::to_owned).collect();
+            Some([old, added].concat().join(","))
+        };
         if !keep_mode && now.proxy_type == ours.proxy_type {
             now.proxy_type.clone_from(&self.proxy_type);
         }
         now
     }
+}
+
+/// The exceptions in `now` that are neither ours nor `old` ones.
+fn added_hosts<'a>(now: impl Iterator<Item = &'a str>, old: impl Fn(&str) -> bool) -> Vec<String> {
+    now.filter(|host| !IGNORE_HOSTS.contains(host) && !old(host))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The entries of a `NoProxyFor` value.
+fn kde_hosts(value: &str) -> impl Iterator<Item = &str> {
+    value.split([',', ' ']).filter(|host| !host.is_empty())
 }
 
 /// A value without its separators: KDE's own settings page writes a colon
@@ -771,7 +788,7 @@ mod tests {
         let off = (String::new(), 0);
         // What the user changed after `apply`, and what must differ from the
         // old settings once restored.
-        let rows: [(&str, Edit, Edit); 7] = [
+        let rows: [(&str, Edit, Edit); 8] = [
             ("nothing", |_| {}, |_| {}),
             (
                 "the HTTP proxy",
@@ -803,10 +820,12 @@ mod tests {
             (
                 "an exception added",
                 |s| s.ignore_hosts.push("new.example".into()),
-                |s| {
-                    s.ignore_hosts = GnomeBackup::applied(2080).ignore_hosts;
-                    s.ignore_hosts.push("new.example".into());
-                },
+                |s| s.ignore_hosts.push("new.example".into()),
+            ),
+            (
+                "an exception of ours removed",
+                |s| drop(s.ignore_hosts.remove(0)),
+                |_| {},
             ),
             (
                 "the mode",
@@ -853,7 +872,7 @@ mod tests {
             socks_proxy: Some("socks://old.socks 3".into()),
             no_proxy_for: Some("old.example".into()),
         };
-        let rows: [(&str, Edit, Edit); 8] = [
+        let rows: [(&str, Edit, Edit); 9] = [
             ("nothing", |_| {}, |_| {}),
             (
                 "the HTTP proxy",
@@ -888,9 +907,14 @@ mod tests {
                 |s| s.socks_proxy = Some(String::new()),
             ),
             (
-                "the ignore list",
-                |s| s.no_proxy_for = Some("new.example".into()),
-                |s| s.no_proxy_for = Some("new.example".into()),
+                "an exception added",
+                |s| s.no_proxy_for = Some("localhost, 127.0.0.0/8, ::1, new.example:81".into()),
+                |s| s.no_proxy_for = Some("old.example,new.example:81".into()),
+            ),
+            (
+                "an exception of ours removed",
+                |s| s.no_proxy_for = Some("localhost".into()),
+                |_| {},
             ),
             (
                 "the type",
