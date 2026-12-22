@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gio, glib::clone};
 use obscure_core::access::{AccessEvent, parse_access_line};
-use obscure_core::config::{ConfigOptions, PROBE_TAGS, TUN_NAME, build, with_api};
+use obscure_core::config::{ConfigOptions, PROBE_TAGS, TUN_NAME, build, is_doh_address, with_api};
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
@@ -431,24 +431,28 @@ impl ConnectionManager {
     }
 
     /// Updates connection settings from Preferences. Reconnects if needed.
-    pub fn update_settings(&self, local_port: u16, dns: &str) {
-        let dns = if dns.trim().is_empty() {
-            obscure_core::profile::DEFAULT_DNS.to_owned()
-        } else {
-            dns.trim().to_owned()
+    /// Returns `false` when `dns` is no DNS over HTTPS address: the previous
+    /// one stays.
+    pub fn update_settings(&self, local_port: u16, dns: &str) -> bool {
+        let dns = match dns.trim() {
+            "" => obscure_core::profile::DEFAULT_DNS,
+            dns => dns,
         };
+        let accepted = is_doh_address(dns);
         let changed = {
             let mut p = self.imp().profiles.borrow_mut();
-            let changed = p.local_port != local_port || p.dns != dns;
-            p.local_port = local_port;
-            p.dns = dns;
-            changed
+            let new_dns = accepted && p.dns != dns;
+            if new_dns {
+                p.dns = dns.to_owned();
+            }
+            std::mem::replace(&mut p.local_port, local_port) != local_port || new_dns
         };
         if changed {
             self.save_profiles();
             self.set_local_port(u32::from(local_port));
             self.reconnect();
         }
+        accepted
     }
 
     // -- subscriptions -------------------------------------------------------

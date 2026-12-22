@@ -206,6 +206,14 @@ fn custom_rule(rule: &RouteRule) -> Option<Value> {
     })
 }
 
+/// `true` for the address of a DNS over HTTPS server. Xray reads other
+/// schemes as other, unencrypted kinds of server.
+pub fn is_doh_address(address: &str) -> bool {
+    address.starts_with("https://")
+        && !address.contains(char::is_whitespace)
+        && url::Url::parse(address).is_ok()
+}
+
 fn dns(opts: &ConfigOptions) -> Value {
     // The DoH server itself must be resolved and reached; `https+local` makes
     // Xray talk to it directly, without looping through the proxy.
@@ -681,6 +689,27 @@ mod tests {
         assert_eq!(kept["stats"]["x"], 1);
         assert_eq!(kept["api"]["listen"], "127.0.0.1:10085");
         assert_eq!(with_api("{}", 1).unwrap()["stats"], json!({}));
+    }
+
+    #[test]
+    fn dns_server_must_be_https() {
+        for good in ["https://1.1.1.1/dns-query", "https://dns.example/x"] {
+            assert!(is_doh_address(good), "{good}");
+        }
+        for bad in [
+            "",
+            "1.1.1.1",
+            "dns.example",
+            "http://1.1.1.1/dns-query",
+            "https+local://1.1.1.1/dns-query",
+            "tcp://1.1.1.1",
+            "https://",
+            "HTTPS://1.1.1.1/dns-query",
+            "https://two words/x",
+            "https://a.example/ x",
+        ] {
+            assert!(!is_doh_address(bad), "{bad}");
+        }
     }
 
     #[test]

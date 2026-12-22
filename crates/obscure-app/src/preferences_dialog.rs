@@ -8,6 +8,7 @@ use gtk::glib;
 use gtk::glib::clone;
 
 use gettextrs::gettext;
+use obscure_core::config::is_doh_address;
 use obscure_core::profile::{RouteRule, RuleTarget};
 
 use crate::connection::ConnectionManager;
@@ -160,9 +161,17 @@ impl PreferencesDialog {
         imp.dns_row.connect_apply(clone!(
             #[weak]
             dialog,
-            move |_| dialog.push_settings()
+            move |_| {
+                if !dialog.push_settings() {
+                    dialog.add_toast(adw::Toast::new(&dns_refused_message()));
+                }
+            }
         ));
-        dialog.connect_closed(|d| d.push_settings());
+        imp.dns_row.connect_changed(mark_dns);
+        mark_dns(&imp.dns_row);
+        dialog.connect_closed(|d| {
+            d.push_settings();
+        });
 
         // Advanced: global shortcut (GSettings), route rules, JSON editor.
         settings
@@ -296,12 +305,29 @@ impl PreferencesDialog {
         ));
     }
 
-    fn push_settings(&self) {
+    /// Returns `false` when the DNS server was refused.
+    fn push_settings(&self) -> bool {
         let imp = self.imp();
-        let Some(m) = imp.manager.get() else { return };
+        let Some(m) = imp.manager.get() else {
+            return true;
+        };
         let port = imp.port_row.value().clamp(1025.0, 65535.0) as u16;
-        m.update_settings(port, &imp.dns_row.text());
+        m.update_settings(port, &imp.dns_row.text())
     }
+}
+
+/// Shows whether the DNS server typed so far can be used.
+fn mark_dns(row: &adw::EntryRow) {
+    let text = row.text();
+    if text.trim().is_empty() || is_doh_address(text.trim()) {
+        row.remove_css_class("error");
+    } else {
+        row.add_css_class("error");
+    }
+}
+
+fn dns_refused_message() -> String {
+    gettext("The DNS server was not changed: its address must start with https://.")
 }
 
 fn target_label(t: RuleTarget) -> String {

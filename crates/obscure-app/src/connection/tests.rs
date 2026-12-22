@@ -364,3 +364,16 @@ fn silent_listener() -> (u16, impl Sized) {
     }
     (addr.port(), (listener, queued))
 }
+
+#[test]
+fn plain_dns_server_refused() {
+    in_own_home("plain_dns_server_refused", async |t| {
+        let m = t.manager(&[1001]);
+        assert!(!m.update_settings(3000, "8.8.8.8"));
+        let kept = m.profiles();
+        assert_eq!(kept.dns, obscure_core::profile::DEFAULT_DNS);
+        assert_eq!(kept.local_port, 3000);
+        assert!(m.update_settings(3000, " https://dns.example/q "));
+        assert_eq!(m.profiles().dns, "https://dns.example/q");
+    });
+}
