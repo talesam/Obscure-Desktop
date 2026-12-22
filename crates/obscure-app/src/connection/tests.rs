@@ -159,6 +159,17 @@ fn until(seconds: u64, met: impl Fn() -> bool) -> impl Future<Output = ()> {
     }
 }
 
+/// The body of each notification, as they come.
+fn notifications(m: &ConnectionManager) -> std::rc::Rc<RefCell<Vec<String>>> {
+    let told = std::rc::Rc::<RefCell<Vec<String>>>::default();
+    let list = told.clone();
+    m.connect_local("notification", false, move |values| {
+        list.borrow_mut().push(values[2].get().unwrap());
+        None
+    });
+    told
+}
+
 async fn pause(ms: u64) {
     glib::timeout_future(Duration::from_millis(ms)).await;
 }
@@ -198,6 +209,48 @@ fn disconnect_cancels_pending_reconnect() {
         assert!(idle(&m));
         assert_eq!(m.status_text(), gettext("Disconnected"));
         assert_eq!(t.starts(), [1001]);
+    });
+}
+
+#[test]
+fn toggle_while_disconnecting_connects() {
+    in_own_home("toggle_while_disconnecting_connects", async |t| {
+        let m = t.manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        m.toggle();
+        m.toggle();
+        until(10, || t.starts().len() == 2 && m.connected()).await;
+        // And back, however often.
+        m.toggle();
+        m.toggle();
+        m.toggle();
+        until(10, || idle(&m)).await;
+        pause(1000).await;
+        assert!(idle(&m));
+        assert_eq!(t.starts(), [1001, 1001]);
+    });
+}
+
+#[test]
+fn late_events_stay_unseen() {
+    in_own_home("late_events_stay_unseen", async |t| {
+        let m = t.manager(&[1001]);
+        let told = notifications(&m);
+        // The engine is ready before the main loop hears of it.
+        m.connect();
+        while t.starts().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        m.disconnect();
+        let shown = m.clone();
+        until(10, || {
+            assert!(!shown.connected());
+            !shown.busy()
+        })
+        .await;
+        assert_eq!(told.borrow().len(), 0, "{told:?}");
     });
 }
 

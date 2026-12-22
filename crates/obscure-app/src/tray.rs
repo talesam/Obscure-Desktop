@@ -20,7 +20,7 @@ pub enum TrayCmd {
 pub struct ObscureTray {
     tx: async_channel::Sender<TrayCmd>,
     pub connected: bool,
-    pub busy: bool,
+    pub wanted: bool,
     pub server_name: String,
     pub status_text: String,
 }
@@ -77,7 +77,7 @@ impl ksni::Tray for ObscureTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let toggle_label = if self.connected || self.busy {
+        let toggle_label = if self.wanted {
             gettext("Disconnect")
         } else {
             gettext("Connect")
@@ -117,7 +117,7 @@ pub async fn spawn(tx: async_channel::Sender<TrayCmd>) -> Option<ksni::Handle<Ob
     let tray = ObscureTray {
         tx,
         connected: false,
-        busy: false,
+        wanted: false,
         server_name: String::new(),
         status_text: String::new(),
     };

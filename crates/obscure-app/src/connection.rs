@@ -96,6 +96,9 @@ pub enum Wish {
     /// Connected with the current choices, once the running session, which has
     /// older ones, has ended.
     Reconnected,
+    /// Connected from the start, choice of the fastest server included, once
+    /// the session being ended is gone.
+    ConnectedAnew,
 }
 
 /// Commands from the UI to the actor.
@@ -162,7 +165,9 @@ mod imp {
         pub log: RefCell<VecDeque<String>>,
         pub access: RefCell<VecDeque<AccessEvent>>,
         pub cmd_tx: RefCell<Option<tokio::sync::mpsc::Sender<Cmd>>>,
-        pub wish: Cell<super::Wish>,
+        /// `wanted`: the person asked for a connection, up or not.
+        #[property(name = "wanted", type = bool, get = |m: &Self| m.wish.get() != Wish::Disconnected)]
+        pub wish: Cell<Wish>,
         pub last_error: RefCell<Option<String>>,
         /// The last change is only in memory; the user knows.
         pub save_failed: Cell<bool>,
@@ -200,7 +205,7 @@ mod imp {
                 log: RefCell::new(VecDeque::new()),
                 access: RefCell::new(VecDeque::new()),
                 cmd_tx: RefCell::new(None),
-                wish: Cell::new(super::Wish::default()),
+                wish: Cell::new(Wish::default()),
                 last_error: RefCell::new(None),
                 save_failed: Cell::new(false),
                 session: Cell::new(0),
@@ -905,7 +910,7 @@ impl ConnectionManager {
     }
 
     pub fn toggle(&self) {
-        if self.connected() || self.busy() {
+        if self.wanted() {
             self.disconnect();
         } else {
             self.connect();
@@ -915,9 +920,14 @@ impl ConnectionManager {
     /// Starts the session over with the current choices. Without a session
     /// there is nothing to do: the next one reads them when it starts.
     fn reconnect(&self) {
-        if self.imp().wish.get() != Wish::Disconnected && self.stop_session() {
-            self.imp().wish.set(Wish::Reconnected);
+        if self.imp().wish.get() == Wish::Connected && self.stop_session() {
+            self.set_wish(Wish::Reconnected);
         }
+    }
+
+    fn set_wish(&self, wish: Wish) {
+        self.imp().wish.set(wish);
+        self.notify_wanted();
     }
 
     /// `true` while a session is running or starting (not during the
@@ -950,10 +960,18 @@ impl ConnectionManager {
     }
 
     fn connect_with(&self, at_login: bool) {
-        if self.busy() || self.connected() {
+        if self.wanted() {
             return;
         }
-        self.imp().wish.set(Wish::Connected);
+        if self.session_active() {
+            self.set_wish(Wish::ConnectedAnew);
+        } else {
+            self.start(at_login);
+        }
+    }
+
+    fn start(&self, at_login: bool) {
+        self.set_wish(Wish::Connected);
         if self.imp().profiles.borrow().auto_select
             && self.imp().profiles.borrow().servers.len() > 1
         {
@@ -996,12 +1014,12 @@ impl ConnectionManager {
             })
         };
         let Some(params) = params else {
-            self.imp().wish.set(Wish::Disconnected);
+            self.set_wish(Wish::Disconnected);
             self.set_status_text(gettext("Choose a server to connect"));
             return;
         };
 
-        self.imp().wish.set(Wish::Connected);
+        self.set_wish(Wish::Connected);
         self.set_busy(true);
         *self.imp().last_error.borrow_mut() = None;
         self.set_status_text(gettext("Connecting…"));
@@ -1031,21 +1049,19 @@ impl ConnectionManager {
                 }
                 // The actor is gone. Normally its last event already settled
                 // the state; if it panicked, don't leave the UI "connecting".
-                if this.imp().session.get() == session && (this.busy() || this.connected()) {
+                if this.imp().session.get() == session && this.session_active() {
                     this.push_log("connection engine stopped unexpectedly".into());
                     runtime().spawn(async {
                         let _ = SysProxy::new(paths::state_file()).restore().await;
                     });
-                    this.imp().wish.set(Wish::Disconnected);
-                    this.finish_session();
-                    this.set_status_text(gettext("Disconnected"));
+                    this.finish_session(gettext("Disconnected"));
                 }
             }
         ));
     }
 
     pub fn disconnect(&self) {
-        self.imp().wish.set(Wish::Disconnected);
+        self.set_wish(Wish::Disconnected);
         if !self.stop_session() && self.busy() {
             // Still choosing the fastest server.
             self.stop_latency_test();
@@ -1067,7 +1083,29 @@ impl ConnectionManager {
     }
 
     fn handle_event(&self, ev: UiEvent) {
+        let ending = self.imp().wish.get() != Wish::Connected;
         match ev {
+            UiEvent::Log(line) => self.push_log(line),
+            UiEvent::Disconnected => self.finish_session(gettext("Disconnected")),
+            UiEvent::Failed(err) => {
+                tracing::error!("connection failed: {err}");
+                self.push_log(format!("error: {err}"));
+                if ending {
+                    self.finish_session(gettext("Disconnected"));
+                } else {
+                    let msg = error_message(&err);
+                    self.finish_session(msg.clone());
+                    self.report_failure(&gettext("Connection failed"), msg);
+                }
+            }
+            UiEvent::Progress(Progress::Done { version }) => {
+                self.set_progress_visible(false);
+                self.push_log(format!("Xray {version} installed"));
+                // The country list comes with it.
+                self.resolve_countries();
+            }
+            // Sent before the session heard that it has to end.
+            _ if ending => {}
             UiEvent::Progress(p) => match p {
                 Progress::Resolving => {
                     self.set_status_text(gettext("Preparing the connection engine…"));
@@ -1093,14 +1131,9 @@ impl ConnectionManager {
                 Progress::Extracting => {
                     self.set_status_text(gettext("Installing the connection engine…"))
                 }
-                Progress::Done { version } => {
-                    self.set_progress_visible(false);
-                    self.push_log(format!("Xray {version} installed"));
-                    // The country list comes with it.
-                    self.resolve_countries();
-                }
+                // Handled above.
+                Progress::Done { .. } => {}
             },
-            UiEvent::Log(line) => self.push_log(line),
             UiEvent::Restarting(attempt) => {
                 self.set_connected(false);
                 self.set_busy(true);
@@ -1148,38 +1181,27 @@ impl ConnectionManager {
                     );
                 }
             }
-            UiEvent::Disconnected => {
-                self.set_status_text(gettext("Disconnected"));
-                self.finish_session();
-            }
-            UiEvent::Failed(err) => {
-                let msg = error_message(&err);
-                tracing::error!("connection failed: {err}");
-                self.push_log(format!("error: {err}"));
-                if self.finish_session() {
-                    return;
-                }
-                self.imp().wish.set(Wish::Disconnected);
-                self.set_status_text(msg.clone());
-                self.report_failure(&gettext("Connection failed"), msg);
-            }
         }
     }
 
-    /// Settles the end of a session; `true` when the next one is starting.
-    fn finish_session(&self) -> bool {
+    /// Settles the end of a session and starts the next one if there is a wish
+    /// for it.
+    fn finish_session(&self, status: String) {
         *self.imp().cmd_tx.borrow_mut() = None;
         self.set_traffic_text(String::new());
         self.set_progress_visible(false);
         self.set_busy(false);
         self.set_connected(false);
-        let again = self.imp().wish.get() == Wish::Reconnected;
-        if again {
+        self.set_status_text(status);
+        match self.imp().wish.get() {
+            Wish::Disconnected => {}
+            // It ended by itself.
+            Wish::Connected => self.set_wish(Wish::Disconnected),
             // Same server: a settings change must not re-run the automatic
             // "fastest server" pick and switch servers.
-            self.connect_selected(false);
+            Wish::Reconnected => self.connect_selected(false),
+            Wish::ConnectedAnew => self.start(false),
         }
-        again
     }
 }
 

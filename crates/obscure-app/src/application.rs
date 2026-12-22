@@ -16,7 +16,7 @@ use obscure_core::APP_VERSION;
 #[derive(Clone)]
 struct TrayState {
     connected: bool,
-    busy: bool,
+    wanted: bool,
     server: String,
     status: String,
 }
@@ -482,7 +482,7 @@ impl ObscureApplication {
         let m = self.manager();
         let snapshot = |m: &ConnectionManager| TrayState {
             connected: m.connected(),
-            busy: m.busy(),
+            wanted: m.wanted(),
             server: m.selected_name(),
             status: m.status_text(),
         };
@@ -493,7 +493,7 @@ impl ObscureApplication {
                 handle
                     .update(move |t| {
                         t.connected = state.connected;
-                        t.busy = state.busy;
+                        t.wanted = state.wanted;
                         t.server_name = state.server;
                         t.status_text = state.status;
                     })
@@ -508,7 +508,7 @@ impl ObscureApplication {
             let _ = tx.send(snapshot(m));
         };
         m.connect_connected_notify(update.clone());
-        m.connect_busy_notify(update.clone());
+        m.connect_wanted_notify(update.clone());
         m.connect_selected_name_notify(update.clone());
         m.connect_status_text_notify(update);
     }
