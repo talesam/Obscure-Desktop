@@ -22,7 +22,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 futures-util = "0.3"
 sha2 = "0.10"
 hex = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 gio = { workspace = true }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "transport", "channel"] }
