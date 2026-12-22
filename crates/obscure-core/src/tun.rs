@@ -5,7 +5,7 @@
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::probe::TUNNEL_TARGETS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapStatus {
@@ -167,12 +168,15 @@ fn output_interface(mut attributes: &[u8]) -> Option<u32> {
 
 /// `true` when the IPv4 traffic to the internet leaves through `iface`.
 fn gets_the_traffic(iface: &str) -> bool {
-    // Reserved for documentation, so no one has a route just for it.
-    const ANYWHERE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     let index = std::fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
         .ok()
         .and_then(|index| index.trim().parse().ok());
-    index.is_some() && index == outgoing_interface(ANYWHERE)
+    // One of them may have a route of its own.
+    index.is_some()
+        && TUNNEL_TARGETS.iter().any(|target| match target.ip() {
+            IpAddr::V4(address) => outgoing_interface(address) == index,
+            IpAddr::V6(_) => false,
+        })
 }
 
 /// Waits until the traffic goes through `iface`, for which Xray sets up a route
