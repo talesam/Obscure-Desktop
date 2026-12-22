@@ -35,13 +35,6 @@ options=(!lto)
 source=("git+${url}.git")
 md5sums=('SKIP')
 
-# Automatically detect and use the correct install file
-if [ -e "${pkgname}.install" ]; then
-    install=${pkgname}.install
-elif [ -e "pkgbuild.install" ]; then
-    install=pkgbuild.install
-fi
-
 prepare() {
     cd "${srcdir}/${_repo}"
     export CARGO_HOME="${srcdir}/cargo-home"
