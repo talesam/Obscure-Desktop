@@ -265,12 +265,17 @@ impl ObscureApplication {
                 while rx.recv().await.is_ok() {
                     app.manager().toggle();
                 }
-                let Ok(Err(e)) = session.await else { return };
-                tracing::warn!("global shortcut unavailable: {e}");
+                let Ok(Some(failure)) = session.await else {
+                    return;
+                };
+                tracing::warn!("global shortcut unavailable: {}", failure.error);
                 running.take();
                 // At start the portal may only be late: the preference stays
                 // for the next one.
-                if !at_start || matches!(e, ashpd::Error::Response(_)) {
+                if !at_start
+                    || failure.registered
+                    || matches!(failure.error, ashpd::Error::Response(_))
+                {
                     let _ = app.settings().set_boolean("global-shortcut", false);
                 }
             });
