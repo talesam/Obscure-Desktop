@@ -367,6 +367,10 @@ msgstr "As configurações de proxy do sistema da sessão anterior foram restaur
 msgid "Start hidden in the tray (used by autostart)"
 msgstr "Iniciar oculto na bandeja (usado pela inicialização automática)"
 
+#: crates/obscure-app/src/application.rs:224
+msgid "Show the version"
+msgstr "Mostra a versão"
+
 #. Translators: replace with your name and, optionally, e-mail.
 #: crates/obscure-app/src/application.rs:495
 msgid "translator-credits"
@@ -696,6 +700,12 @@ msgid_plural "%n links could not be read."
 msgstr[0] "%n link não pôde ser lido."
 msgstr[1] "%n links não puderam ser lidos."
 
+#: crates/obscure-app/src/import_dialog.rs:331
+msgid "%n web address will not be added. If it is a subscription, paste it alone."
+msgid_plural "%n web addresses will not be added. If they are subscriptions, paste one at a time."
+msgstr[0] "%n endereço da web não será adicionado. Se for uma assinatura, cole-o sozinho."
+msgstr[1] "%n endereços da web não serão adicionados. Se forem assinaturas, cole um de cada vez."
+
 #: crates/obscure-app/src/import_dialog.rs:295
 msgid "No QR code was found in that image."
 msgstr "Nenhum QR code encontrado nessa imagem."
@@ -716,9 +726,21 @@ msgstr "Copiar log"
 msgid "Clear log"
 msgstr "Limpar log"
 
+#: crates/obscure-app/src/ui/log-dialog.blp:33
+msgid "Nothing logged yet"
+msgstr "Nada registrado ainda"
+
+#: crates/obscure-app/src/ui/log-dialog.blp:34
+msgid "What the engine reports about the connection appears here."
+msgstr "O que o motor informa sobre a conexão aparece aqui."
+
 #: crates/obscure-app/src/ui/server-dialog.blp:5
 msgid "Server"
 msgstr "Servidor"
+
+#: crates/obscure-app/src/ui/server-dialog.blp:38
+msgid "The link of this server is too long for a QR code. Copy it instead."
+msgstr "O link deste servidor é longo demais para um QR code. Copie-o."
 
 #: crates/obscure-app/src/ui/server-dialog.blp:44
 msgid "Name"
@@ -732,13 +754,17 @@ msgstr "Endereço"
 msgid "Copy Link"
 msgstr "Copiar link"
 
-#: crates/obscure-app/src/log_dialog.rs:84
-msgid "Nothing logged yet. Connect to see what the engine reports."
-msgstr "Nada registrado ainda. Conecte para ver o que o motor informa."
-
 #: crates/obscure-app/src/server_dialog.rs:61
 msgid "Link copied."
 msgstr "Link copiado."
+
+#: crates/obscure-app/src/preferences_dialog.rs:106
+msgid "No system tray was found, so closing the window quits Obscure."
+msgstr "Nenhuma bandeja do sistema foi encontrada, então fechar a janela encerra o Obscure."
+
+#: crates/obscure-app/src/preferences_dialog.rs:109
+msgid "Obscure opens when you log in."
+msgstr "O Obscure abre quando você entra na sessão."
 
 #: crates/obscure-app/src/preferences_dialog.rs:128
 msgid "The system did not allow Obscure to start automatically."
@@ -871,6 +897,12 @@ msgstr "pelo servidor"
 msgid "DNS lookup"
 msgstr "consulta DNS"
 
+#: crates/obscure-app/src/connections_dialog.rs:222
+msgid "%n connection"
+msgid_plural "%n connections"
+msgstr[0] "%n conexão"
+msgstr[1] "%n conexões"
+
 #: crates/obscure-app/src/ui/json-dialog.blp:5
 msgid "Engine Configuration"
 msgstr "Configuração do motor"
@@ -899,6 +931,18 @@ msgstr "Descartar a configuração personalizada e deixar o Obscure gerar de nov
 msgid "Only change this if you know the Xray configuration format. A broken configuration stops connections."
 msgstr "Só mude isto se conhecer o formato de configuração do Xray. Uma configuração quebrada impede as conexões."
 
+#: crates/obscure-app/src/json_dialog.rs:148
+msgid "Discard your changes?"
+msgstr "Descartar suas alterações?"
+
+#: crates/obscure-app/src/json_dialog.rs:149
+msgid "The configuration you edited was not put to use."
+msgstr "A configuração que você editou não foi posta em uso."
+
+#: crates/obscure-app/src/json_dialog.rs:153
+msgid "Discard"
+msgstr "Descartar"
+
 #: crates/obscure-app/src/json_dialog.rs:71
 msgid "Back to the automatic configuration."
 msgstr "De volta à configuração automática."
@@ -919,9 +963,17 @@ msgstr "Escolha um servidor primeiro."
 msgid "Not valid JSON: %s"
 msgstr "JSON inválido: %s"
 
+#: crates/obscure-app/src/json_dialog.rs:200
+msgid "The configuration needs an inbound on 127.0.0.1 port %s, the local port in Preferences."
+msgstr "A configuração precisa de um inbound em 127.0.0.1, porta %s, a porta local das Preferências."
+
 #: crates/obscure-app/src/json_dialog.rs:157
 msgid "Configuration accepted by the engine and in use."
 msgstr "Configuração aceita pelo motor e em uso."
+
+#: crates/obscure-app/src/json_dialog.rs:252
+msgid "Configuration accepted by the engine. It will be used when you connect."
+msgstr "Configuração aceita pelo motor. Ela será usada quando você conectar."
 
 #: crates/obscure-app/src/json_dialog.rs:162
 msgid "Configuration accepted by the engine."
