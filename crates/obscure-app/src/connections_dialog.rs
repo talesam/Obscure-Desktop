@@ -1,11 +1,13 @@
 //! "Live connections": a terminal-like stream of what is going where,
-//! built from Xray's access log. Colour tells the route: via the server,
-//! direct, or blocked.
+//! built from Xray's access log. Color tells the route: via the server,
+//! direct, or blocked. The style sheet gives the colors to the legend, and
+//! the text takes them from there.
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use gettextrs::gettext;
+use gettextrs::{gettext, ngettext};
 use gtk::glib;
+use gtk::glib::clone;
 use obscure_core::access::{AccessEvent, Verdict};
 
 use crate::connection::{AccessEventBox, ConnectionManager};
@@ -23,12 +25,20 @@ mod imp {
         #[template_child]
         pub banner: TemplateChild<adw::Banner>,
         #[template_child]
+        pub proxy_legend: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub direct_legend: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub block_legend: TemplateChild<gtk::Label>,
+        #[template_child]
         pub scrolled: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
         pub text_view: TemplateChild<gtk::TextView>,
         pub manager: std::cell::OnceCell<ConnectionManager>,
         pub handlers: std::cell::RefCell<Vec<glib::SignalHandlerId>>,
         pub count: std::cell::Cell<usize>,
+        /// Connections made since the view was paused.
+        pub missed: std::cell::Cell<usize>,
     }
 
     #[glib::object_subclass]
@@ -50,6 +60,17 @@ mod imp {
     #[gtk::template_callbacks]
     impl ConnectionsDialog {
         #[template_callback]
+        fn on_pause_toggled(&self, button: &gtk::ToggleButton) {
+            let missed = self.missed.take();
+            if let (false, Some(m)) = (button.is_active(), self.manager.get()) {
+                let events = m.access_events();
+                for ev in &events[events.len().saturating_sub(missed)..] {
+                    self.obj().append(ev);
+                }
+            }
+        }
+
+        #[template_callback]
         fn on_copy_clicked(&self, _b: &gtk::Button) {
             let buffer = self.text_view.buffer();
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
@@ -62,35 +83,37 @@ mod imp {
                 m.clear_access_events();
             }
             self.text_view.buffer().set_text("");
-            self.count.set(0);
-            self.obj().update_counter();
+            self.missed.set(0);
+            self.obj().set_count(0);
         }
     }
 
     impl ObjectImpl for ConnectionsDialog {
         fn constructed(&self) {
             self.parent_constructed();
-            let buffer = self.text_view.buffer();
-            for (name, class) in [
-                ("proxy", "accent"),
-                ("direct", "dim"),
-                ("block", "error"),
-                ("time", "time"),
-                ("rejected", "warning"),
-            ] {
-                let tag = gtk::TextTag::new(Some(name));
-                match class {
-                    "accent" => tag.set_foreground(Some("#3584e4")),
-                    "dim" => tag.set_foreground(Some("#9a9996")),
-                    "error" => {
-                        tag.set_foreground(Some("#e01b24"));
-                        tag.set_strikethrough(true);
-                    }
-                    "warning" => tag.set_foreground(Some("#e5a50a")),
-                    _ => tag.set_foreground(Some("#77767b")),
-                }
-                buffer.tag_table().add(&tag);
+            let tags = self.text_view.buffer().tag_table();
+            for name in ["time", "proxy", "direct", "block", "rejected"] {
+                tags.add(&gtk::TextTag::new(Some(name)));
             }
+            if let Some(tag) = tags.lookup("block") {
+                tag.set_strikethrough(true);
+            }
+            adw::StyleManager::default().connect_closure(
+                "notify",
+                false,
+                glib::closure_local!(
+                    #[watch(rename_to = dialog)]
+                    self.obj(),
+                    move |_: adw::StyleManager, _: glib::ParamSpec| {
+                        // The legend has its new colors only after the next frame.
+                        glib::idle_add_local_once(clone!(
+                            #[weak]
+                            dialog,
+                            move || dialog.imp().color_text()
+                        ));
+                    }
+                ),
+            );
         }
 
         fn dispose(&self) {
@@ -101,7 +124,31 @@ mod imp {
             }
         }
     }
-    impl WidgetImpl for ConnectionsDialog {}
+
+    impl ConnectionsDialog {
+        fn color_text(&self) {
+            let tags = self.text_view.buffer().tag_table();
+            for (name, legend) in [
+                ("time", &self.direct_legend),
+                ("proxy", &self.proxy_legend),
+                ("direct", &self.direct_legend),
+                ("block", &self.block_legend),
+                ("rejected", &self.block_legend),
+            ] {
+                if let Some(tag) = tags.lookup(name) {
+                    tag.set_foreground_rgba(Some(&legend.color()));
+                }
+            }
+        }
+    }
+
+    impl WidgetImpl for ConnectionsDialog {
+        /// The legend inherits its colors, so it has none before this.
+        fn map(&self) {
+            self.parent_map();
+            self.color_text();
+        }
+    }
     impl AdwDialogImpl for ConnectionsDialog {}
 }
 
@@ -117,10 +164,11 @@ impl ConnectionsDialog {
         let imp = dialog.imp();
         imp.manager.set(manager.clone()).expect("set once");
 
-        for ev in manager.access_events() {
-            dialog.append(&ev);
+        let events = manager.access_events();
+        for ev in &events {
+            dialog.append(ev);
         }
-        dialog.update_counter();
+        dialog.set_count(events.len());
 
         manager
             .bind_property("connected", &*imp.banner, "revealed")
@@ -135,10 +183,13 @@ impl ConnectionsDialog {
                 #[weak]
                 dialog,
                 move |_m: ConnectionManager, ev: AccessEventBox| {
-                    if !dialog.imp().pause_button.is_active() {
+                    let imp = dialog.imp();
+                    if imp.pause_button.is_active() {
+                        imp.missed.set(imp.missed.get() + 1);
+                    } else {
                         dialog.append(&ev.0);
-                        dialog.update_counter();
                     }
+                    dialog.set_count(imp.count.get() + 1);
                 }
             ),
         );
@@ -173,11 +224,16 @@ impl ConnectionsDialog {
             buffer.insert_with_tags_by_name(end, &format!("{}  ", ev.time), &["time"]);
             buffer.insert_with_tags_by_name(end, &line, &[tag]);
         });
-        imp.count.set(imp.count.get() + 1);
     }
 
-    fn update_counter(&self) {
-        let n = self.imp().count.get();
-        self.imp().counter_label.set_label(&n.to_string());
+    fn set_count(&self, count: usize) {
+        self.imp().count.set(count);
+        let label = &self.imp().counter_label;
+        let number = count.to_string();
+        label.set_label(&number);
+        let words =
+            ngettext("%n connection", "%n connections", count as u32).replace("%n", &number);
+        label.set_tooltip_text(Some(&words));
+        label.update_property(&[gtk::accessible::Property::Label(&words)]);
     }
 }

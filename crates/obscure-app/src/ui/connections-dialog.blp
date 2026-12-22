@@ -13,6 +13,7 @@ template $ObscureConnectionsDialog: Adw.Dialog {
       ToggleButton pause_button {
         icon-name: "media-playback-pause-symbolic";
         tooltip-text: _("Pause");
+        toggled => $on_pause_toggled() swapped;
       }
 
       [start]
@@ -45,14 +46,15 @@ template $ObscureConnectionsDialog: Adw.Dialog {
         title: _("Connect to see the traffic as it happens.");
       }
 
-      Box legend {
-        orientation: horizontal;
-        spacing: 18;
-        halign: center;
+      Adw.WrapBox {
+        align: 0.5;
+        child-spacing: 18;
         margin-top: 6;
         margin-bottom: 6;
+        margin-start: 12;
+        margin-end: 12;
 
-        Label {
+        Label proxy_legend {
           label: _("→ via server");
 
           styles [
@@ -61,7 +63,7 @@ template $ObscureConnectionsDialog: Adw.Dialog {
           ]
         }
 
-        Label {
+        Label direct_legend {
           label: _("→ direct");
 
           styles [
@@ -70,7 +72,7 @@ template $ObscureConnectionsDialog: Adw.Dialog {
           ]
         }
 
-        Label {
+        Label block_legend {
           label: _("✕ blocked");
 
           styles [
@@ -84,6 +86,10 @@ template $ObscureConnectionsDialog: Adw.Dialog {
         vexpand: true;
 
         TextView text_view {
+          accessibility {
+            label: _("Live Connections");
+          }
+
           editable: false;
           cursor-visible: false;
           monospace: true;

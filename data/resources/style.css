@@ -53,9 +53,10 @@ statuspage.obscure-hero .icon {
   font-size: 0.95em;
 }
 
-.obscure-out-proxy { color: #3584e4; }
-.obscure-out-direct { color: #9a9996; }
-.obscure-out-block { color: #e01b24; }
+/* The text of Live Connections takes its colors from these labels too. */
+.obscure-out-proxy { color: var(--accent-color); }
+.obscure-out-direct { color: alpha(currentColor, 0.75); }
+.obscure-out-block { color: var(--error-color); }
 
 /* A row without a flag keeps the space of one, so the names stay in line. */
 .obscure-has-flags .obscure-flag {
