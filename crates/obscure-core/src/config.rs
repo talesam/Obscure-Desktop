@@ -350,11 +350,18 @@ fn stream_settings(server: &Server) -> Value {
             }
             ss["wsSettings"] = w;
         }
-        Transport::Grpc { service_name, mode } => {
+        Transport::Grpc {
+            service_name,
+            mode,
+            authority,
+        } => {
             ss["network"] = json!("grpc");
             let mut g = json!({ "serviceName": service_name.clone().unwrap_or_default() });
             if mode.as_deref() == Some("multi") {
                 g["multiMode"] = json!(true);
+            }
+            if let Some(authority) = authority {
+                g["authority"] = json!(authority);
             }
             ss["grpcSettings"] = g;
         }
@@ -913,5 +920,30 @@ mod tests {
         ))
         .unwrap();
         assert!(stream_settings(&plain)["tcpSettings"].is_null());
+    }
+
+    #[test]
+    fn grpc_authority_reaches_the_config() {
+        use base64::Engine;
+        let vmess = |field: &str| {
+            let json = format!(
+                r#"{{"add":"h.example","port":443,"id":"{UUID}","net":"grpc","path":"svc","{field}":"cdn.example","tls":"tls"}}"#
+            );
+            format!(
+                "vmess://{}",
+                base64::engine::general_purpose::STANDARD.encode(json)
+            )
+        };
+        for link in [
+            format!("vless://{UUID}@h.example:443?type=grpc&serviceName=svc&authority=cdn.example"),
+            vmess("authority"),
+            vmess("host"),
+        ] {
+            let s = parse_link(&link).unwrap();
+            for s in [parse_link(&crate::links::to_link(&s)).unwrap(), s] {
+                let grpc = &stream_settings(&s)["grpcSettings"];
+                assert_eq!(grpc["authority"], "cdn.example", "{link}");
+            }
+        }
     }
 }

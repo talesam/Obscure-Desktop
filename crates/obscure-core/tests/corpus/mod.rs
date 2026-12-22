@@ -46,7 +46,7 @@ pub fn links() -> Vec<String> {
             "vless://{UUID}@104.16.1.1:443?type=ws&path=%2Fws&host=cdn.example.com&security=tls#WS%20CDN%20IP"
         ),
         format!(
-            "vless://{UUID}@g.example:443?type=grpc&serviceName=svc&mode=multi&security=tls&sni=g.example#gRPC%20multi"
+            "vless://{UUID}@g.example:443?type=grpc&serviceName=svc&mode=multi&authority=cdn.example&security=tls&sni=g.example#gRPC%20multi"
         ),
         format!(
             "vless://{UUID}@g.example:80?type=grpc&serviceName=svc&mode=gun&security=none#gRPC%20gun"

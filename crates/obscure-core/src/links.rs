@@ -123,6 +123,9 @@ pub enum Transport {
         service_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
+        /// `:authority` sent instead of the TLS server name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority: Option<String>,
     },
     Xhttp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,6 +514,7 @@ fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
         "grpc" | "gun" => Transport::Grpc {
             service_name: opt(q, "serviceName"),
             mode: opt(q, "mode"),
+            authority: opt(q, "authority"),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: opt(q, "path"),
@@ -594,9 +598,14 @@ fn push_transport_params(t: &Transport, params: &mut Vec<(String, String)>) {
             add(params, "path", path);
             add(params, "host", host);
         }
-        Transport::Grpc { service_name, mode } => {
+        Transport::Grpc {
+            service_name,
+            mode,
+            authority,
+        } => {
             add(params, "serviceName", service_name);
             add(params, "mode", mode);
+            add(params, "authority", authority);
         }
         Transport::Xhttp {
             path,
@@ -738,6 +747,13 @@ struct VmessJson {
     header_type: String,
     #[serde(default, deserialize_with = "lenient_string")]
     host: String,
+    /// gRPC authority as 3x-ui writes it; v2rayN uses `host`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    authority: String,
     #[serde(default, deserialize_with = "lenient_string")]
     path: String,
     #[serde(default, deserialize_with = "lenient_string")]
@@ -858,6 +874,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
         "grpc" | "gun" => Transport::Grpc {
             service_name: non_empty(&j.path),
             mode: header_type,
+            authority: non_empty(&j.authority).or_else(|| non_empty(&j.host)),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: non_empty(&j.path),
@@ -937,9 +954,16 @@ fn vmess_link(server: &Server, uuid: &str, alter_id: u32, security: &str) -> Str
             host,
         } => ("tcp", host.clone(), path.clone(), header_type.clone()),
         Transport::Ws { path, host } => ("ws", host.clone(), path.clone(), None),
-        Transport::Grpc { service_name, mode } => {
-            ("grpc", None, service_name.clone(), mode.clone())
-        }
+        Transport::Grpc {
+            service_name,
+            mode,
+            authority,
+        } => (
+            "grpc",
+            authority.clone(),
+            service_name.clone(),
+            mode.clone(),
+        ),
         Transport::Xhttp {
             path, host, mode, ..
         } => ("xhttp", host.clone(), path.clone(), mode.clone()),
@@ -973,6 +997,7 @@ fn vmess_link(server: &Server, uuid: &str, alter_id: u32, security: &str) -> Str
         net: net.into(),
         header_type: header_type.unwrap_or_else(|| "none".into()),
         host: host.unwrap_or_default(),
+        authority: String::new(),
         path: path.unwrap_or_default(),
         tls: tls.into(),
         sni: sni.unwrap_or_default(),
@@ -1363,7 +1388,8 @@ mod tests {
             s.transport,
             Transport::Grpc {
                 service_name: Some("svc".into()),
-                mode: None
+                mode: None,
+                authority: None
             }
         );
     }
@@ -1719,7 +1745,8 @@ mod tests {
             s.transport,
             Transport::Grpc {
                 service_name: Some("svc".into()),
-                mode: Some("multi".into())
+                mode: Some("multi".into()),
+                authority: None
             }
         );
         assert!(matches!(
