@@ -8,6 +8,14 @@ template $ObscureWindow: Adw.ApplicationWindow {
   width-request: 360;
   height-request: 294;
 
+  Adw.Breakpoint {
+    condition ("max-width: 490sp")
+
+    setters {
+      mode_group.orientation: vertical;
+    }
+  }
+
   content: Adw.ToolbarView toolbar_view {
     [top]
     Adw.HeaderBar {
@@ -74,7 +82,7 @@ template $ObscureWindow: Adw.ApplicationWindow {
 
             Adw.Clamp {
               maximum-size: 560;
-              tightening-threshold: 400;
+              tightening-threshold: 560;
 
               Box {
                 orientation: vertical;
@@ -176,7 +184,6 @@ template $ObscureWindow: Adw.ApplicationWindow {
                   title: _("How to apply");
 
                   Adw.ToggleGroup mode_group {
-                    homogeneous: true;
                     notify::active-name => $on_mode_changed() swapped;
 
                     Adw.Toggle {
@@ -233,47 +240,64 @@ template $ObscureWindow: Adw.ApplicationWindow {
                 }
 
                 Adw.PreferencesGroup {
-                  title: _("Servers");
+                  Adw.WrapBox {
+                    justify: spread;
+                    justify-last-line: true;
+                    child-spacing: 6;
+                    margin-bottom: 6;
 
-                  [header-suffix]
-                  Box {
-                    orientation: horizontal;
-                    spacing: 6;
-                    valign: center;
-
-                    Label {
-                      label: _("Automatic");
-                      tooltip-text: _("Tests all servers when you connect and picks the quickest one.");
+                    Label servers_title {
+                      label: _("Servers");
+                      xalign: 0;
 
                       styles [
-                        "caption",
-                        "dim-label",
+                        "heading",
                       ]
                     }
 
-                    Switch auto_switch {
+                    Box {
+                      orientation: horizontal;
+                      spacing: 6;
                       valign: center;
-                      tooltip-text: _("Automatic: fastest server");
-                      notify::active => $on_auto_toggled() swapped;
-                    }
 
-                    Button test_all_button {
-                      valign: center;
-                      tooltip-text: _("Measure the response time of every server");
-                      clicked => $on_test_all_clicked() swapped;
+                      Label {
+                        label: _("Automatic");
+                        tooltip-text: _("Tests all servers when you connect and picks the quickest one.");
 
-                      Adw.ButtonContent {
-                        icon-name: "network-transmit-receive-symbolic";
-                        label: _("Test All");
+                        styles [
+                          "caption",
+                          "dim-label",
+                        ]
                       }
 
-                      styles [
-                        "flat",
-                      ]
+                      Switch auto_switch {
+                        valign: center;
+                        tooltip-text: _("Automatic: fastest server");
+                        notify::active => $on_auto_toggled() swapped;
+                      }
+
+                      Button test_all_button {
+                        valign: center;
+                        tooltip-text: _("Measure the response time of every server");
+                        clicked => $on_test_all_clicked() swapped;
+
+                        Adw.ButtonContent {
+                          icon-name: "network-transmit-receive-symbolic";
+                          label: _("Test All");
+                        }
+
+                        styles [
+                          "flat",
+                        ]
+                      }
                     }
                   }
 
                   ListBox servers_list {
+                    accessibility {
+                      labelled-by: servers_title;
+                    }
+
                     selection-mode: none;
                     row-activated => $on_server_activated() swapped;
 
