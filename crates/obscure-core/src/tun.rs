@@ -59,6 +59,7 @@ pub fn is_nosuid(path: &Path) -> bool {
     is_nosuid_in(path, &mounts)
 }
 
+/// Of several mounts on one point the last is the visible one.
 pub fn is_nosuid_in(path: &Path, mounts: &str) -> bool {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut best: Option<(PathBuf, bool)> = None;
@@ -73,7 +74,7 @@ pub fn is_nosuid_in(path: &Path, mounts: &str) -> bool {
         if path.starts_with(&mount)
             && best
                 .as_ref()
-                .is_none_or(|(m, _)| mount.as_os_str().len() > m.as_os_str().len())
+                .is_none_or(|(m, _)| mount.as_os_str().len() >= m.as_os_str().len())
         {
             let nosuid = opts.split(',').any(|o| o == "nosuid");
             best = Some((mount, nosuid));
@@ -221,6 +222,8 @@ tmpfs /home/u/.local/share/flatpak tmpfs rw,nosuid,nodev 0 0
         ));
         assert!(is_nosuid_in(Path::new("/mnt/with space/xray"), mounts));
         assert!(!is_nosuid_in(Path::new("/usr/bin/xray"), mounts));
+        let stacked = "/dev/a /home ext4 rw 0 0\n/dev/b /home ext4 rw,nosuid 0 0\n";
+        assert!(is_nosuid_in(Path::new("/home/u/xray"), stacked));
     }
 
     #[test]
