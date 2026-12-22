@@ -15,6 +15,16 @@ use crate::server_dialog::ServerDialog;
 use crate::server_object::{LATENCY_FAILED, ServerObject};
 use crate::subscription_object::SubscriptionObject;
 
+/// What went wrong, which decides when it no longer matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Failure {
+    File,
+    Subscription,
+    StuckProxy,
+    #[default]
+    Other,
+}
+
 mod imp {
     use super::*;
 
@@ -67,8 +77,8 @@ mod imp {
         pub manager: std::cell::OnceCell<ConnectionManager>,
         /// Handlers on the (longer-lived) manager, removed in `dispose`.
         pub manager_handlers: std::cell::RefCell<Vec<glib::SignalHandlerId>>,
-        /// `failure_banner` is about a subscription.
-        pub subscription_failed: std::cell::Cell<bool>,
+        /// What `failure_banner` is about.
+        pub failure: std::cell::Cell<Failure>,
     }
 
     #[glib::object_subclass]
@@ -296,14 +306,18 @@ impl ObscureWindow {
                             Ok(Some(bytes)) => {
                                 win.show_import_dialog(Some(&String::from_utf8_lossy(&bytes)));
                             }
-                            Ok(None) => win.show_failure(&file_too_large_message()),
+                            Ok(None) => win.show_failure(Failure::File, &file_too_large_message()),
                             Err(e) => {
                                 tracing::warn!("cannot read file: {e}");
-                                win.show_failure(&gettext("Could not read that file."));
+                                win.show_failure(
+                                    Failure::File,
+                                    &gettext("Could not read that file."),
+                                );
                             }
                         }
                     });
                 }
+                                win.hide_failure(Failure::File);
             ),
         );
     }
@@ -353,7 +367,7 @@ impl ObscureWindow {
                 #[weak(rename_to = win)]
                 self,
                 move |_dialog: ImportDialog, url: String| {
-                    win.subscription_started();
+                    win.hide_failure(Failure::Subscription);
                     let progress = plain_toast(&downloading_subscription_message());
                     progress.set_timeout(0);
                     win.imp().toast_overlay.add_toast(progress.clone());
@@ -398,18 +412,27 @@ impl ObscureWindow {
         self.imp().toast_overlay.add_toast(plain_toast(text));
     }
 
-    /// Shows `text` whole until the person closes it.
-    fn show_failure(&self, text: &str) {
+    /// Shows `text` whole until the person closes it or it no longer matters.
+    fn show_failure(&self, failure: Failure, text: &str) {
         let banner = &self.imp().failure_banner;
-        self.imp().subscription_failed.set(false);
+        self.imp().failure.set(failure);
         banner.set_title(text);
         banner.set_revealed(true);
         self.announce(text, gtk::AccessibleAnnouncementPriority::Medium);
     }
 
-    /// The failure of an earlier download no longer matters.
-    fn subscription_started(&self) {
-        if self.imp().subscription_failed.take() {
+    /// Shows a failure the connection told of.
+    fn show_connection_failure(&self, text: &str) {
+        let failure = if text == stuck_proxy_message() {
+            Failure::StuckProxy
+        } else {
+            Failure::Other
+        };
+        self.show_failure(failure, text);
+    }
+
+    fn hide_failure(&self, failure: Failure) {
+        if self.imp().failure.get() == failure {
             self.imp().failure_banner.set_revealed(false);
         }
     }
@@ -417,10 +440,25 @@ impl ObscureWindow {
     fn subscription_finished(&self, result: Result<String, obscure_core::Error>) {
         match result {
             Ok(message) => self.toast(&message),
-            Err(e) => {
-                self.show_failure(&error_message(&e));
-                self.imp().subscription_failed.set(true);
-            }
+            Err(e) => self.show_failure(Failure::Subscription, &error_message(&e)),
+        }
+    }
+
+    /// The page shown changed and took the focus with it.
+    fn focus_page(&self) {
+        if let Some(dialog) = self.visible_dialog() {
+            // It gives the focus back to what had it, which is gone.
+            dialog.connect_closed(clone!(
+                #[weak(rename_to = win)]
+                self,
+                move |_| {
+                    glib::idle_add_local_once(move || win.focus_page());
+                }
+            ));
+        } else if self.manager().has_servers() {
+            self.imp().connect_button.grab_focus();
+        } else {
+            self.imp().add_button.grab_focus();
         }
     }
 
@@ -514,14 +552,14 @@ impl ObscureWindow {
                     if let Some(msg) = m.last_error()
                         && msg != m.status_text()
                     {
-                        win.show_failure(&msg);
+                        win.show_connection_failure(&msg);
                     }
                 }
             ),
         );
 
         if let Some(msg) = m.take_startup_warning() {
-            self.show_failure(&msg);
+            self.show_connection_failure(&msg);
         }
 
         imp.servers_list.bind_model(
@@ -535,6 +573,16 @@ impl ObscureWindow {
         );
         imp.subscriptions_list.bind_model(
             Some(m.subscriptions()),
+        m.connect_closure(
+            "proxy-settled",
+            false,
+            glib::closure_local!(
+                #[weak(rename_to = win)]
+                self,
+                move |_m: ConnectionManager| win.hide_failure(Failure::StuckProxy)
+            ),
+        );
+
             clone!(
                 #[weak(rename_to = win)]
                 self,
@@ -631,7 +679,7 @@ impl ObscureWindow {
             #[weak(rename_to = win)]
             self,
             move |_| {
-                win.subscription_started();
+                win.hide_failure(Failure::Subscription);
                 win.manager().update_subscription(
                     id.clone(),
                     clone!(

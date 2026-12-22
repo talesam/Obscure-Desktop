@@ -7,7 +7,7 @@ use gettextrs::gettext;
 use gtk::{gio, glib};
 
 use crate::config::{APP_ID, PROFILE};
-use crate::connection::ConnectionManager;
+use crate::connection::{ConnectionManager, STUCK_PROXY_NOTE};
 use crate::tray::{ObscureTray, TrayCmd};
 use crate::window::ObscureWindow;
 use obscure_core::APP_VERSION;
@@ -318,6 +318,15 @@ impl ObscureApplication {
     }
 
     /// When running from the meson build tree (development profile, not
+        self.manager().connect_closure(
+            "proxy-settled",
+            false,
+            glib::closure_local!(
+                #[weak(rename_to = app)]
+                self,
+                move |_m: ConnectionManager| app.withdraw_notification(STUCK_PROXY_NOTE)
+            ),
+        );
     /// installed) the icons are not in the icon theme; add build/data/icons
     /// as an unthemed search path so the app icon still shows up.
     fn setup_uninstalled_icons(&self) {

@@ -50,6 +50,9 @@ const AUTOMATIC_GRACE: Duration = Duration::from_millis(500);
 /// How many of the fastest servers Automatic asks for an answer.
 const AUTOMATIC_CANDIDATES: usize = 3;
 
+/// The notification about a system proxy that could not be turned off.
+pub const STUCK_PROXY_NOTE: &str = "stuck-proxy";
+
 /// The notification on whether there is a connection.
 const STATE_NOTE: &str = "connection-state";
 
@@ -90,6 +93,8 @@ enum UiEvent {
     Traffic(TrafficSample),
     /// The session ends and the desktop did not take its settings back.
     ProxyStuck,
+    /// The desktop has the settings it should have.
+    ProxySettled,
     Disconnected,
     Failed(Error),
 }
@@ -300,6 +305,8 @@ mod imp {
                 vec![
                     // `last_error` has a new message for the user.
                     glib::subclass::Signal::builder("failed").build(),
+                    // The advice of `stuck_proxy_message` no longer holds.
+                    glib::subclass::Signal::builder("proxy-settled").build(),
                     // Emitted for every new log line (String).
                     glib::subclass::Signal::builder("log-line")
                         .param_types([String::static_type()])
@@ -1321,11 +1328,17 @@ impl ConnectionManager {
                     Wish::Reconnected | Wish::ConnectedAnew
                 ) {
                     self.report_failure(
-                        "stuck-proxy",
+                        STUCK_PROXY_NOTE,
                         &gettext("Disconnected"),
                         stuck_proxy_message(),
                     );
                 }
+            }
+            UiEvent::ProxySettled => {
+                let mut warning = self.imp().startup_warning.borrow_mut();
+                warning.take_if(|w| *w == stuck_proxy_message());
+                drop(warning);
+                self.emit_by_name::<()>("proxy-settled", &[]);
             }
             // Sent before the session heard that it has to end.
             _ if ending => {}
@@ -1584,10 +1597,15 @@ async fn actor(
         ui: &ui,
     };
     proxy.clear_leftovers().await;
-    let outcome = run_session(&params, &user_agent, &mut proxy, &ui, &mut cmds, &mut shown).await;
-    if proxy.settings.is_dirty() {
-        let _ = ui.send_blocking(UiEvent::ProxyStuck);
+    if !proxy.settings.is_dirty() {
+        let _ = ui.send_blocking(UiEvent::ProxySettled);
     }
+    let outcome = run_session(&params, &user_agent, &mut proxy, &ui, &mut cmds, &mut shown).await;
+    let _ = ui.send_blocking(if proxy.settings.is_dirty() {
+        UiEvent::ProxyStuck
+    } else {
+        UiEvent::ProxySettled
+    });
     let _ = ui.send_blocking(match outcome {
         Ok(()) => UiEvent::Disconnected,
         Err(e) => UiEvent::Failed(e),
@@ -2000,7 +2018,7 @@ fn direct_traffic_message() -> String {
     gettext("Trying to connect again. Until then, sites open without the protected connection.")
 }
 
-fn stuck_proxy_message() -> String {
+pub fn stuck_proxy_message() -> String {
     gettext(
         "The system proxy could not be turned off, so sites may not open. Turn it off in the network settings of your system.",
     )

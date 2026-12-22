@@ -796,11 +796,18 @@ fn stuck_proxy_is_told_and_retried() {
         assert_eq!(*ids.borrow(), ["stuck-proxy", "connection-state"]);
         t.mark("refused-1001", false);
 
+        // The advice goes once it would do harm.
+        let settled = std::rc::Rc::new(Cell::new(false));
+        let seen = settled.clone();
+        m.connect_local("proxy-settled", false, move |_| {
+            seen.set(true);
+            None
+        });
         t.lock_kde(false);
         m.set_apply_mode_from_ui("local_only");
         m.connect();
         until(10, || m.connected()).await;
-        assert!(!left.is_dirty());
+        assert!(settled.get() && !left.is_dirty());
         m.shutdown();
     });
 }
