@@ -170,7 +170,7 @@ impl Transport {
             Some(h) if h.eq_ignore_ascii_case("http") => Ok(Self::Tcp {
                 header_type,
                 path,
-                host: host.map(ascii_authorities).transpose()?,
+                host: host.map(sent_authorities),
             }),
             Some(h) => Err(Error::MalformedLink(format!("unknown tcp header `{h}`"))),
         }
@@ -576,21 +576,27 @@ fn ascii_host(host: String) -> Result<String> {
     }
 }
 
-/// [`ascii_host`] for a comma-separated list of hosts with optional ports.
-fn ascii_authorities(list: String) -> Result<String> {
+/// [`ascii_host`] for a name that is only sent, never looked up: one that
+/// cannot be converted stays as written.
+fn sent_host(host: String) -> String {
+    ascii_host(host.clone()).unwrap_or(host)
+}
+
+/// [`sent_host`] for a comma-separated list of hosts with optional ports.
+fn sent_authorities(list: String) -> String {
     if list.is_ascii() {
-        return Ok(list);
+        return list;
     }
     let converted: Vec<String> = split_list(&list)
         .into_iter()
         .map(|item| match item.rsplit_once(':') {
             Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-                Ok(format!("{}:{port}", ascii_host(host.to_owned())?))
+                format!("{}:{port}", sent_host(host.to_owned()))
             }
-            _ => ascii_host(item),
+            _ => sent_host(item),
         })
-        .collect::<Result<_>>()?;
-    Ok(converted.join(","))
+        .collect();
+    converted.join(",")
 }
 
 fn encode(s: &str) -> String {
@@ -619,7 +625,7 @@ fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
         "grpc" | "gun" => Transport::Grpc {
             service_name: opt(q, "serviceName"),
             mode: opt(q, "mode"),
-            authority: opt(q, "authority").map(ascii_authorities).transpose()?,
+            authority: opt(q, "authority").map(sent_authorities),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: opt(q, "path"),
@@ -653,7 +659,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
     Ok(match kind.to_ascii_lowercase().as_str() {
         "none" | "" => Security::None,
         "tls" | "xtls" => Security::Tls {
-            sni: opt(q, "sni").map(ascii_host).transpose()?,
+            sni: opt(q, "sni").map(sent_host),
             alpn: opt(q, "alpn").map(|a| split_list(&a)).unwrap_or_default(),
             fingerprint: opt(q, "fp"),
             allow_insecure: is_truthy(
@@ -665,7 +671,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
             verify_peer_cert_by_name: opt(q, "vcn"),
         },
         "reality" => Security::Reality {
-            sni: opt(q, "sni").map(ascii_host).transpose()?,
+            sni: opt(q, "sni").map(sent_host),
             fingerprint: opt(q, "fp"),
             public_key: opt(q, "pbk")
                 .ok_or_else(|| Error::MalformedLink("reality link without `pbk`".into()))?,
@@ -982,8 +988,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
             mode: header_type,
             authority: non_empty(&j.authority)
                 .or_else(|| non_empty(&j.host))
-                .map(ascii_authorities)
-                .transpose()?,
+                .map(sent_authorities),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: non_empty(&j.path),
@@ -1004,7 +1009,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
     };
     let security = match j.tls.trim().to_ascii_lowercase().as_str() {
         "tls" | "xtls" => Security::Tls {
-            sni: non_empty(&j.sni).map(ascii_host).transpose()?,
+            sni: non_empty(&j.sni).map(sent_host),
             alpn: split_list(&j.alpn),
             fingerprint: non_empty(&j.fp),
             allow_insecure: is_truthy(Some(&j.allow_insecure)),
@@ -2247,5 +2252,25 @@ mod tests {
             let error = legacy(tail).unwrap_err().to_string();
             assert!(!error.contains("base64"), "{tail}: {error}");
         }
+    }
+
+    #[test]
+    fn unconvertible_host_names_stay_written() {
+        let s = parse_link(&format!(
+            "vless://{UUID}@h.example:80?headerType=http&host=é/é,münchen.example&security=tls&sni=é/é"
+        ))
+        .unwrap();
+        assert!(matches!(&s.transport, Transport::Tcp { host, .. }
+            if host.as_deref() == Some("é/é,xn--mnchen-3ya.example")));
+        assert!(matches!(&s.security, Security::Tls { sni, .. }
+            if sni.as_deref() == Some("é/é")));
+        assert_eq!(parse_link(&to_link(&s)).unwrap(), s);
+        let s = parse_link(&format!(
+            "vless://{UUID}@h.example:80?type=grpc&authority=é/é"
+        ))
+        .unwrap();
+        assert!(matches!(&s.transport, Transport::Grpc { authority, .. }
+            if authority.as_deref() == Some("é/é")));
+        assert!(parse_link(&format!("vless://{UUID}@é%2Fé:80")).is_err());
     }
 }
