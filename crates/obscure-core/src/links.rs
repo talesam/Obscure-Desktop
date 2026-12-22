@@ -468,18 +468,57 @@ impl Parsed {
 /// names whole, and links and panels supply them.
 pub const MAX_NAME_CHARS: usize = 100;
 
-/// A name safe to show: without control characters, line separators or
-/// text direction overrides, at most [`MAX_NAME_CHARS`] long. `None` if
-/// nothing is left.
+/// A name safe to show: without control or invisible characters or text
+/// direction overrides, at most [`MAX_NAME_CHARS`] long. `None` if nothing
+/// is left.
 pub(crate) fn clean_name(name: &str) -> Option<String> {
-    let visible: String = name
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect();
-    let cut: String = visible.trim().chars().take(MAX_NAME_CHARS).collect();
-    Some(cut.trim_end().to_owned()).filter(|s| !s.is_empty())
+    let mut chars = name.chars().filter(|c| !is_invisible(*c)).peekable();
+    let mut clean = String::new();
+    while let Some(c) = chars.next() {
+        let last = clean.chars().next_back();
+        // Joiners shape emoji and Persian or Indic words; between ASCII
+        // letters they only hide.
+        let keep = if is_joiner(c) {
+            last.is_some_and(|l| !l.is_ascii() && (is_base(l) || is_variation(l)))
+                && chars.peek().is_some_and(|n| !n.is_ascii() && is_base(*n))
+        } else {
+            !is_variation(c) || last.is_some_and(is_base)
+        };
+        if keep {
+            clean.push(c);
+        }
+    }
+    let cut: String = clean.trim().chars().take(MAX_NAME_CHARS).collect();
+    let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || is_joiner(c));
+    Some(cut.to_owned()).filter(|s| !s.is_empty())
+}
+
+/// The selectors of the text and emoji form of a character.
+fn is_variation(c: char) -> bool {
+    matches!(c, '\u{fe0e}' | '\u{fe0f}')
+}
+
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}')
+}
+
+/// Whether a joiner or a variation selector can apply to the character.
+fn is_base(c: char) -> bool {
+    !c.is_whitespace() && !is_joiner(c) && !is_variation(c)
+}
+
+/// Characters that show nothing or reorder the text around them, except
+/// the joiners and the two selectors emoji use.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 pub(crate) fn name_or_default(name: &str, host: &str, port: u16) -> String {
@@ -2060,6 +2099,25 @@ mod tests {
         assert_eq!(name_of("%00A%0AB%1B%E2%80%AEC%7F%20"), "ABC");
         assert_eq!(name_of("%0A%00"), "h.example:443");
         assert_eq!(name_of("%F0%9F%87%A7%F0%9F%87%B7%20Rio"), "🇧🇷 Rio");
+        for blank in [
+            "\u{200b}",
+            "\u{200d}\u{fe0f}",
+            "\u{feff}\u{2060}",
+            "\u{3164}\u{2800}",
+            "\u{ad} \u{e0041}",
+        ] {
+            assert_eq!(name_of(&encode(blank)), "h.example:443", "{blank:?}");
+        }
+        assert_eq!(
+            name_of(&encode("A\u{200b}B\u{200d}C\u{fe0f}")),
+            "ABC\u{fe0f}"
+        );
+        // Joiners shape emoji and Persian words.
+        for kept in ["❤\u{fe0f}\u{200d}🔥 1", "می\u{200c}خواهم"] {
+            assert_eq!(name_of(&encode(kept)), kept);
+        }
+        let cut = format!("{}\u{200d}é", "é".repeat(MAX_NAME_CHARS - 1));
+        assert_eq!(name_of(&encode(&cut)), "é".repeat(MAX_NAME_CHARS - 1));
         let long = name_of(&"é".repeat(2500));
         assert_eq!(long, "é".repeat(MAX_NAME_CHARS));
 
