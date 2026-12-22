@@ -26,7 +26,7 @@ if os.path.exists(home + "/stuck"):
     signal.pause()
 def greet(conn):
     if conn.recv(1) and os.path.exists(home + "/server-answers"):
-        conn.sendall(b"x")
+        conn.sendall(b"\x15")
     else:
         conn.recv(1 << 16) and conn.recv(1)
 def serve(inbound):

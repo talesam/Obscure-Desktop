@@ -1,5 +1,5 @@
 //! Proof that the server on the far end answers: a TLS greeting goes out and
-//! any byte has to come back.
+//! TLS has to come back.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -27,9 +27,14 @@ pub fn local_addresses(ports: [u16; TARGETS.len()]) -> [SocketAddr; TARGETS.len(
     ports.map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
 }
 
-/// `true` when `server` sends anything back to a TLS greeting. Xray completes
-/// the TCP handshake of a proxied connection by itself, so only received
-/// bytes prove that the far end was reached. The certificate is not looked at.
+/// First byte of a TLS handshake and of a TLS alert.
+const TLS_REPLIES: [u8; 2] = [0x16, 0x15];
+
+/// `true` when `server` answers a TLS greeting in TLS. Xray completes the TCP
+/// handshake of a proxied connection by itself, and a server that does not
+/// know the user may hand the connection to a web server, so neither a
+/// connection nor just any byte proves that the far end was reached. The
+/// certificate is not looked at.
 async fn answers(server: SocketAddr) -> bool {
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(rustls::RootCertStore::empty())
@@ -45,7 +50,11 @@ async fn answers(server: SocketAddr) -> bool {
     let Ok(mut stream) = tokio::net::TcpStream::connect(server).await else {
         return false;
     };
-    stream.write_all(&hello).await.is_ok() && stream.read_u8().await.is_ok()
+    stream.write_all(&hello).await.is_ok()
+        && stream
+            .read_u8()
+            .await
+            .is_ok_and(|first| TLS_REPLIES.contains(&first))
 }
 
 /// Waits until one of `servers` answers.
@@ -75,6 +84,33 @@ pub async fn wait_for_answer(servers: &[SocketAddr], timeout: Duration) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replies `reply` to every connection.
+    async fn stand_in(reply: &'static [u8]) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.write_all(reply).await.unwrap();
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn only_tls_is_an_answer() {
+        for (reply, is_tls) in [
+            (&b"\x16\x03\x03"[..], true),
+            (b"\x15\x03\x03", true),
+            (b"HTTP/1.1 400 Bad Request\r\n", false),
+            (b"\x00", false),
+        ] {
+            let address = stand_in(reply).await;
+            let answer = wait_for_answer(&[address], Duration::from_millis(300)).await;
+            assert_eq!(answer.is_ok(), is_tls, "{reply:?}");
+        }
+    }
 
     #[tokio::test]
     async fn accepted_connection_is_no_answer() {
