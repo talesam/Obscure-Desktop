@@ -439,13 +439,64 @@ fn late_network_still_connects_login() {
         if let Some(login) = m.imp().login.borrow_mut().as_mut() {
             login.policy.max_restarts = 0;
         }
+        m.network_changed(false);
         until(20, || idle(&m)).await;
         assert!(m.last_error().is_some());
         t.server_answers(true);
-        m.network_changed(false);
         m.network_changed(true);
         until(5, || m.connected()).await;
         m.shutdown();
+    });
+}
+
+/// A network goes and another one comes, twice.
+fn change_network(m: &ConnectionManager) {
+    for up in [false, true, false, true] {
+        m.network_changed(up);
+    }
+}
+
+#[test]
+fn settled_login_ignores_network() {
+    in_own_home("settled_login_ignores_network", async |t| {
+        let m = t.manager(&[1001, 1002]);
+        let settled = async |starts: &[u16]| {
+            let connected = m.connected();
+            change_network(&m);
+            pause(700).await;
+            assert_eq!(t.starts(), starts);
+            assert_eq!(m.connected(), connected);
+            m.disconnect();
+            until(5, || idle(&m)).await;
+        };
+
+        // It is up.
+        m.connect_at_login();
+        until(10, || m.connected()).await;
+        settled(&[1001]).await;
+
+        // The person picked another server.
+        t.server_answers(false);
+        m.connect_at_login();
+        until(5, || t.starts().len() == 2).await;
+        m.select_server(&server_id(&m, 1));
+        until(5, || t.starts().len() == 3).await;
+        settled(&[1001, 1001, 1002]).await;
+
+        // No network would help.
+        t.mark("refused-1002", true);
+        m.connect_at_login();
+        until(5, || idle(&m)).await;
+        t.mark("refused-1002", false);
+        settled(&[1001, 1001, 1002]).await;
+
+        // It was tried enough, with a network.
+        m.connect_at_login();
+        if let Some(login) = m.imp().login.borrow_mut().as_mut() {
+            login.policy.max_restarts = 0;
+        }
+        until(20, || idle(&m)).await;
+        settled(&[1001, 1001, 1002, 1002]).await;
     });
 }
 

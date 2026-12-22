@@ -1126,14 +1126,16 @@ impl ConnectionManager {
             failure,
             Error::NoAnswer | Error::Http(_) | Error::GeoMissing { .. }
         );
-        let mut login = self.imp().login.borrow_mut();
-        if !offline {
-            *login = None;
-        }
-        let Some(login) = login.as_mut() else {
+        let mut slot = self.imp().login.borrow_mut();
+        let Some(login) = slot.as_mut() else {
             return false;
         };
-        let Some(delay) = login.policy.next_delay() else {
+        let delay = login.policy.next_delay().filter(|_| offline);
+        let Some(delay) = delay else {
+            // Only a network still to come can change the outcome.
+            if login.network_up || !offline {
+                *slot = None;
+            }
             return false;
         };
         login.next_try = Some(glib::spawn_future_local(clone!(
