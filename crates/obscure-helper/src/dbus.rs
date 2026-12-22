@@ -60,14 +60,10 @@ impl Helper {
             .get_connection_unix_user(sender.clone().into())
             .await?;
         check_authorization(connection, sender.as_str(), &path).await?;
-        tokio::task::spawn_blocking(move || {
-            let p = std::path::Path::new(&path);
-            crate::grant_tun(p, uid)?;
-            crate::describe_caps(p)
-        })
-        .await
-        .map_err(|e| failed(e.to_string()))?
-        .map_err(failed)
+        tokio::task::spawn_blocking(move || crate::grant_tun(std::path::Path::new(&path), uid))
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .map_err(failed)
     }
 
     /// Protocol version, for clients to detect the helper.

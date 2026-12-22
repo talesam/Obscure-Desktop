@@ -2,21 +2,26 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Command;
 
-fn helper(args: &[&OsStr]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_obscure-helper"))
-        .args(args)
-        .env_remove("PKEXEC_UID")
-        .output()
-        .expect("the helper runs")
+/// The error of a refused `grant-tun`, run as pkexec would for `uid`.
+fn refusal(path: &Path, uid: Option<&str>) -> String {
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_obscure-helper"));
+    helper.arg("grant-tun").arg(path).env_remove("PKEXEC_UID");
+    if let Some(uid) = uid {
+        helper.env("PKEXEC_UID", uid);
+    }
+    let out = helper.output().expect("the helper runs");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 #[test]
 fn non_utf8_path_refused_cleanly() {
     let path = OsStr::from_bytes(b"/nonexistent/\xff/obscure/core/xray");
-    let out = helper(&[OsStr::new("check-tun"), path]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error = refusal(Path::new(path), Some("1000"));
+    assert!(error.contains("/obscure/core/xray"), "{error}");
 }
 
 #[test]
@@ -28,8 +33,6 @@ fn grant_needs_pkexec() {
     std::fs::create_dir_all(&core).unwrap();
     let xray = core.join("xray");
     std::fs::write(&xray, b"x").unwrap();
-    let out = helper(&[OsStr::new("grant-tun"), xray.as_os_str()]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let error = String::from_utf8_lossy(&out.stderr);
+    let error = refusal(&xray, None);
     assert!(error.contains("PKEXEC_UID"), "{error}");
 }
