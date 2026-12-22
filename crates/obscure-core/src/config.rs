@@ -157,7 +157,7 @@ fn inbounds(opts: &ConfigOptions) -> Value {
         }));
     }
     // A fixed destination each: nothing else can be reached through them.
-    for ((tag, target), port) in PROBE_TAGS
+    for ((tag, (host, host_port)), port) in PROBE_TAGS
         .iter()
         .zip(TARGETS)
         .zip(opts.probe_ports.into_iter().flatten())
@@ -167,7 +167,7 @@ fn inbounds(opts: &ConfigOptions) -> Value {
             "listen": "127.0.0.1",
             "port": port,
             "protocol": "dokodemo-door",
-            "settings": { "address": target.ip(), "port": target.port(), "network": "tcp" }
+            "settings": { "address": host, "port": host_port, "network": "tcp" }
         }));
     }
     Value::Array(list)
@@ -674,7 +674,7 @@ mod tests {
     fn probe_reaches_only_its_targets() {
         let s = parse_link(&format!("vless://{UUID}@1.1.1.1:443?security=none#T")).unwrap();
         let rules = [RouteRule {
-            pattern: "8.8.8.8".into(),
+            pattern: "gstatic.com".into(),
             target: RuleTarget::Direct,
         }];
         let mut opts = ConfigOptions::new(&s);
@@ -698,7 +698,7 @@ mod tests {
             probes,
             [
                 (json!(4001), json!("1.1.1.1")),
-                (json!(4002), json!("8.8.8.8"))
+                (json!(4002), json!("www.gstatic.com"))
             ]
         );
         let first = &cfg["routing"]["rules"][0];

@@ -429,6 +429,14 @@ impl ObscureWindow {
         let imp = self.imp();
         let m = self.manager();
 
+        let update_shown = |win: &Self| {
+            win.manager()
+                .set_shown(win.is_mapped() && !win.is_suspended());
+        };
+        self.connect_map(update_shown);
+        self.connect_unmap(update_shown);
+        self.connect_suspended_notify(update_shown);
+
         m.bind_property("selected_name", &*imp.server_label, "label")
             .sync_create()
             .build();
@@ -490,7 +498,7 @@ impl ObscureWindow {
         );
         let handlers = [
             m.connect_connected_notify(update_button.clone()),
-            m.connect_busy_notify(update_button.clone()),
+            m.connect_wanted_notify(update_button.clone()),
         ];
         imp.manager_handlers.borrow_mut().extend(handlers);
         update_button(m);
@@ -683,7 +691,9 @@ impl ObscureWindow {
 
     fn update_connect_button(&self, m: &ConnectionManager) {
         let imp = self.imp();
-        let (label, icon, status_icon, css_add, css_remove) = if m.connected() {
+        // While it disconnects the button already offers the next connection.
+        let connected = m.connected() && m.wanted();
+        let (label, icon, status_icon, css_add, css_remove) = if connected {
             (
                 gettext("Disconnect"),
                 "network-vpn-disabled-symbolic",
@@ -691,7 +701,7 @@ impl ObscureWindow {
                 "destructive-action",
                 "suggested-action",
             )
-        } else if m.busy() {
+        } else if m.wanted() {
             (
                 gettext("Cancel"),
                 "process-stop-symbolic",
@@ -713,7 +723,7 @@ impl ObscureWindow {
         imp.status_icon.set_icon_name(Some(status_icon));
         imp.connect_button.remove_css_class(css_remove);
         imp.connect_button.add_css_class(css_add);
-        if m.connected() {
+        if connected {
             imp.status_icon.remove_css_class("dim-label");
             imp.status_icon.add_css_class("success");
         } else {

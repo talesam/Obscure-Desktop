@@ -16,7 +16,7 @@ use obscure_core::APP_VERSION;
 #[derive(Clone)]
 struct TrayState {
     connected: bool,
-    busy: bool,
+    wanted: bool,
     server: String,
     status: String,
 }
@@ -265,12 +265,17 @@ impl ObscureApplication {
                 while rx.recv().await.is_ok() {
                     app.manager().toggle();
                 }
-                let Ok(Err(e)) = session.await else { return };
-                tracing::warn!("global shortcut unavailable: {e}");
+                let Ok(Some(failure)) = session.await else {
+                    return;
+                };
+                tracing::warn!("global shortcut unavailable: {}", failure.error);
                 running.take();
                 // At start the portal may only be late: the preference stays
                 // for the next one.
-                if !at_start || matches!(e, ashpd::Error::Response(_)) {
+                if !at_start
+                    || failure.registered
+                    || matches!(failure.error, ashpd::Error::Response(_))
+                {
                     let _ = app.settings().set_boolean("global-shortcut", false);
                 }
             });
@@ -482,7 +487,7 @@ impl ObscureApplication {
         let m = self.manager();
         let snapshot = |m: &ConnectionManager| TrayState {
             connected: m.connected(),
-            busy: m.busy(),
+            wanted: m.wanted(),
             server: m.selected_name(),
             status: m.status_text(),
         };
@@ -493,7 +498,7 @@ impl ObscureApplication {
                 handle
                     .update(move |t| {
                         t.connected = state.connected;
-                        t.busy = state.busy;
+                        t.wanted = state.wanted;
                         t.server_name = state.server;
                         t.status_text = state.status;
                     })
@@ -508,7 +513,7 @@ impl ObscureApplication {
             let _ = tx.send(snapshot(m));
         };
         m.connect_connected_notify(update.clone());
-        m.connect_busy_notify(update.clone());
+        m.connect_wanted_notify(update.clone());
         m.connect_selected_name_notify(update.clone());
         m.connect_status_text_notify(update);
     }

@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gettextrs::gettext;
@@ -15,14 +16,17 @@ use obscure_core::config::{ConfigOptions, PROBE_TAGS, TUN_NAME, build, is_doh_ad
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
-use obscure_core::probe::{TARGETS, local_addresses, wait_for_answer};
-use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
+use obscure_core::probe::{TARGETS, TUNNEL_TARGETS, local_addresses, wait_for_answer};
+use obscure_core::profile::{
+    ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule, ServerEntry,
+};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
 use obscure_core::subscription::{Fetched, fetch};
 use obscure_core::supervisor::{CoreEvent, RestartPolicy, RunningCore, Supervisor, write_config};
 use obscure_core::sysproxy::SysProxy;
 use obscure_core::tun::{CapStatus, capabilities, grant, wait_until_routed};
 use obscure_core::{Error, paths};
+use tokio::time::MissedTickBehavior;
 
 use crate::humanize::error_message;
 use crate::list_model;
@@ -41,8 +45,13 @@ const AUTOMATIC_TESTS_AT_ONCE: usize = 64;
 /// How long Automatic waits for a faster server after the first answer.
 const AUTOMATIC_GRACE: Duration = Duration::from_millis(500);
 
+/// How many of the fastest servers Automatic asks for an answer.
+const AUTOMATIC_CANDIDATES: usize = 3;
+
 /// Leaves room for a slow first handshake with the server.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same while there is another server to try.
+const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Boxed access event so it can travel through a GLib signal.
@@ -55,27 +64,43 @@ pub struct AccessEventBox(pub AccessEvent);
 enum UiEvent {
     Progress(Progress),
     Log(String),
-    /// Connected. `first` is false after an automatic core restart, which
-    /// must not notify the user again.
     Connected {
-        first: bool,
+        used: Arc<Candidate>,
+        /// `false` after a restart the user did not hear of.
+        notify: bool,
         /// `false` when the desktop refused the system proxy.
         proxy_applied: bool,
     },
     /// The core is starting, or being asked whether the server answers.
-    Starting,
+    Starting {
+        /// The first candidate; the ones before did not answer.
+        first: bool,
+    },
     AwaitingPermission,
-    /// The core died and is being restarted (attempt number).
-    Restarting(u32),
+    /// The core died and is being restarted.
+    Restarting {
+        /// The desktop goes without us until then.
+        direct: bool,
+    },
     Traffic(TrafficSample),
+    /// The session ends and the desktop did not take its settings back.
+    ProxyStuck,
     Disconnected,
     Failed(Error),
+}
+
+/// A server to connect to.
+#[derive(Debug, Clone)]
+struct Candidate {
+    id: String,
+    server: Server,
 }
 
 /// Everything the actor needs to (re)build the Xray configuration.
 #[derive(Debug, Clone)]
 struct SessionParams {
-    server: Server,
+    /// Tried in this order.
+    candidates: Vec<Arc<Candidate>>,
     local_port: u16,
     route_preset: RoutePreset,
     listed_domains: Vec<String>,
@@ -83,8 +108,39 @@ struct SessionParams {
     dns: String,
     custom_rules: Vec<RouteRule>,
     config_override: Option<String>,
-    /// Started with the desktop, maybe before the network is up.
-    at_login: bool,
+}
+
+/// A connection asked for by the start of the program, maybe before the
+/// network is up. Dropped once it is up or the person takes over.
+pub struct Login {
+    policy: RestartPolicy,
+    next_try: Option<glib::JoinHandle<()>>,
+    monitor: gio::NetworkMonitor,
+    /// `None` once a network has come: to follow every change could go on
+    /// forever.
+    watch: Option<glib::SignalHandlerId>,
+    network_up: bool,
+}
+
+impl Login {
+    fn stop_waiting(&mut self) {
+        if let Some(next_try) = self.next_try.take() {
+            next_try.abort();
+        }
+    }
+
+    fn stop_watching(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            self.monitor.disconnect(watch);
+        }
+    }
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.stop_waiting();
+        self.stop_watching();
+    }
 }
 
 /// What the user last asked for.
@@ -96,6 +152,9 @@ pub enum Wish {
     /// Connected with the current choices, once the running session, which has
     /// older ones, has ended.
     Reconnected,
+    /// Connected from the start, choice of the fastest server included, once
+    /// the session being ended is gone.
+    ConnectedAnew,
 }
 
 /// Commands from the UI to the actor.
@@ -135,7 +194,7 @@ mod imp {
         /// `local_only`, `system_proxy` or `tunnel` (mirrors ApplyMode).
         #[property(get, set)]
         pub apply_mode: RefCell<String>,
-        /// "↑ 1.2 kB/s · ↓ 3.4 MB/s · 12 MB" while connected, else "".
+        /// "↑ 1.2 kB/s · ↓ 3.4 MB/s · 12 MB" while connected and shown, else "".
         #[property(get, set)]
         pub traffic_text: RefCell<String>,
         /// `all`, `smart` or `only_listed` (mirrors RoutePreset).
@@ -162,13 +221,21 @@ mod imp {
         pub log: RefCell<VecDeque<String>>,
         pub access: RefCell<VecDeque<AccessEvent>>,
         pub cmd_tx: RefCell<Option<tokio::sync::mpsc::Sender<Cmd>>>,
-        pub wish: Cell<super::Wish>,
+        /// `wanted`: the person asked for a connection, up or not.
+        #[property(name = "wanted", type = bool, get = |m: &Self| m.wish.get() != Wish::Disconnected)]
+        pub wish: Cell<Wish>,
         pub last_error: RefCell<Option<String>>,
         /// The last change is only in memory; the user knows.
         pub save_failed: Cell<bool>,
         /// Incremented per connection attempt; events from an older session
         /// are ignored so a slow shutdown cannot clobber the new one.
         pub session: Cell<u64>,
+        /// The session looks for a server by itself: until one answers, the
+        /// selected one is not the one in use.
+        pub choosing: Cell<bool>,
+        pub login: RefCell<Option<Login>>,
+        /// A window is on the screen to show the traffic.
+        pub shown: tokio::sync::watch::Sender<bool>,
         /// The running latency test.
         pub latency_test: RefCell<Option<tokio::task::AbortHandle>>,
         /// Shown once by the first window (e.g. unreadable profiles file).
@@ -200,10 +267,13 @@ mod imp {
                 log: RefCell::new(VecDeque::new()),
                 access: RefCell::new(VecDeque::new()),
                 cmd_tx: RefCell::new(None),
-                wish: Cell::new(super::Wish::default()),
+                wish: Cell::new(Wish::default()),
                 last_error: RefCell::new(None),
                 save_failed: Cell::new(false),
                 session: Cell::new(0),
+                choosing: Cell::new(false),
+                login: RefCell::new(None),
+                shown: tokio::sync::watch::Sender::new(false),
                 latency_test: RefCell::new(None),
                 startup_warning: RefCell::new(None),
             }
@@ -558,11 +628,7 @@ impl ConnectionManager {
     /// The selected server, whatever its name.
     fn selected_server(&self) -> Option<Server> {
         let profiles = self.imp().profiles.borrow();
-        let entry = profiles.selected_entry()?;
-        Some(Server {
-            name: String::new(),
-            ..entry.server.clone()
-        })
+        profiles.selected_entry().map(|e| unnamed(&e.server))
     }
 
     fn set_subscription_updating(&self, id: &str, updating: bool) {
@@ -581,7 +647,7 @@ impl ConnectionManager {
         if self.imp().profiles.borrow_mut().remove_subscription(id) {
             self.save_profiles();
             self.sync_from_profiles();
-            if self.session_active() && self.imp().profiles.borrow().selected != selected_before {
+            if self.uses_selected() && self.imp().profiles.borrow().selected != selected_before {
                 self.disconnect();
             }
         }
@@ -616,13 +682,13 @@ impl ConnectionManager {
         self.test_latency(TESTS_AT_ONCE, None, |_| {});
     }
 
-    /// Replaces a test already running. `done` gets the id of the fastest
-    /// server, if any, unless the test is stopped.
+    /// Replaces a test already running. `done` gets the ids of the servers
+    /// that answered, the fastest first, unless the test is stopped.
     fn test_latency(
         &self,
         at_once: usize,
         stop_after: Option<Duration>,
-        done: impl FnOnce(Option<String>) + 'static,
+        done: impl FnOnce(Vec<String>) + 'static,
     ) {
         self.stop_latency_test();
         let objects: Vec<ServerObject> = self.servers().iter().flatten().collect();
@@ -656,13 +722,13 @@ impl ConnectionManager {
                     let ms = ms.map_or(LATENCY_FAILED, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
                     objects[i].set_latency_ms(ms);
                 }
-                let fastest = task.await.ok().flatten();
+                let answered = task.await.unwrap_or_default();
                 let current = this.imp().latency_test.borrow().as_ref().map(|t| t.id());
                 if current != Some(id) {
                     return;
                 }
                 this.stop_latency_test();
-                done(fastest.map(|i| objects[i].id()));
+                done(answered.into_iter().map(|i| objects[i].id()).collect());
             }
         ));
     }
@@ -777,7 +843,7 @@ impl ConnectionManager {
         self.imp().profiles.borrow_mut().remove(id);
         self.save_profiles();
         self.sync_from_profiles();
-        if was_selected && self.session_active() {
+        if was_selected && self.uses_selected() {
             self.disconnect();
         }
     }
@@ -786,12 +852,13 @@ impl ConnectionManager {
         if !self.select(id) {
             return;
         }
+        self.imp().login.take();
         if self.busy() && !self.session_active() {
             // Chosen by hand while Automatic was still looking.
             self.stop_latency_test();
-            self.connect_selected(false);
+            self.connect_selected();
         } else {
-            self.reconnect();
+            self.end_and(Wish::Reconnected);
         }
     }
 
@@ -873,6 +940,19 @@ impl ConnectionManager {
         self.imp().access.borrow_mut().clear();
     }
 
+    /// Tells whether a window is on the screen: nobody needs the traffic
+    /// otherwise.
+    pub fn set_shown(&self, shown: bool) {
+        self.imp().shown.send_if_modified(|was| {
+            let changed = *was != shown;
+            *was = shown;
+            changed
+        });
+        if !shown {
+            self.set_traffic_text(String::new());
+        }
+    }
+
     // -- connection ---------------------------------------------------------
 
     /// Restores a system proxy left behind by a previous session. Returns
@@ -887,7 +967,13 @@ impl ConnectionManager {
             tracing::warn!("previous session left the system proxy applied; restoring");
             match runtime().block_on(sysproxy.restore()) {
                 Ok(()) => restored = true,
-                Err(e) => tracing::error!("restore failed: {e}"),
+                Err(e) => {
+                    tracing::error!("restore failed: {e}");
+                    self.imp()
+                        .startup_warning
+                        .borrow_mut()
+                        .get_or_insert_with(stuck_proxy_message);
+                }
             }
         }
         let (mode, port) = {
@@ -905,7 +991,7 @@ impl ConnectionManager {
     }
 
     pub fn toggle(&self) {
-        if self.connected() || self.busy() {
+        if self.wanted() {
             self.disconnect();
         } else {
             self.connect();
@@ -915,15 +1001,35 @@ impl ConnectionManager {
     /// Starts the session over with the current choices. Without a session
     /// there is nothing to do: the next one reads them when it starts.
     fn reconnect(&self) {
-        if self.imp().wish.get() != Wish::Disconnected && self.stop_session() {
-            self.imp().wish.set(Wish::Reconnected);
+        let next = if self.imp().choosing.get() {
+            Wish::ConnectedAnew
+        } else {
+            Wish::Reconnected
+        };
+        self.end_and(next);
+    }
+
+    /// Ends the session, if there is one, for the `next`.
+    fn end_and(&self, next: Wish) {
+        if self.wanted() && self.stop_session() {
+            self.set_wish(next);
         }
+    }
+
+    fn set_wish(&self, wish: Wish) {
+        self.imp().wish.set(wish);
+        self.notify_wanted();
     }
 
     /// `true` while a session is running or starting (not during the
     /// fastest-server test, which reads the settings only when it ends).
     fn session_active(&self) -> bool {
         self.imp().cmd_tx.borrow().is_some()
+    }
+
+    /// `true` while the selected server is the one of the session.
+    fn uses_selected(&self) -> bool {
+        self.session_active() && !self.imp().choosing.get()
     }
 
     /// Asks the session to end; `false` when there is none.
@@ -940,20 +1046,91 @@ impl ConnectionManager {
     }
 
     pub fn connect(&self) {
-        self.connect_with(false);
+        if self.wanted() {
+            return;
+        }
+        self.imp().login.take();
+        if self.session_active() {
+            self.set_wish(Wish::ConnectedAnew);
+        } else {
+            self.start();
+        }
     }
 
     /// Connects as soon as the program starts, with patience for a network
     /// that is not up yet.
     pub fn connect_at_login(&self) {
-        self.connect_with(true);
+        let monitor = gio::NetworkMonitor::default();
+        let watch = monitor.connect_network_changed(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, up| this.network_changed(up)
+        ));
+        self.imp().login.replace(Some(Login {
+            policy: RestartPolicy::default(),
+            next_try: None,
+            network_up: monitor.is_network_available(),
+            monitor,
+            watch: Some(watch),
+        }));
+        self.start();
     }
 
-    fn connect_with(&self, at_login: bool) {
-        if self.busy() || self.connected() {
+    /// Starts the connection of the login over when the network comes.
+    fn network_changed(&self, up: bool) {
+        // The tunnel of a session is a network too, and so is told its end.
+        if self.session_active() && self.imp().profiles.borrow().apply_mode == ApplyMode::Tunnel {
             return;
         }
-        self.imp().wish.set(Wish::Connected);
+        if let Some(login) = self.imp().login.borrow_mut().as_mut() {
+            let was_up = std::mem::replace(&mut login.network_up, up);
+            if !up || was_up || login.watch.is_none() {
+                return;
+            }
+            login.stop_watching();
+            login.stop_waiting();
+            login.policy.reset();
+        } else {
+            return;
+        }
+        if self.session_active() {
+            self.end_and(Wish::ConnectedAnew);
+        } else {
+            self.stop_latency_test();
+            self.start();
+        }
+    }
+
+    /// Tries the connection of the login again in a while. Returns `false`
+    /// when `failure` is not for want of a network or it was tried enough.
+    fn retry_login(&self, failure: &Error) -> bool {
+        let offline = matches!(
+            failure,
+            Error::NoAnswer | Error::Http(_) | Error::GeoMissing { .. }
+        );
+        let mut login = self.imp().login.borrow_mut();
+        if !offline {
+            *login = None;
+        }
+        let Some(login) = login.as_mut() else {
+            return false;
+        };
+        let Some(delay) = login.policy.next_delay() else {
+            return false;
+        };
+        login.next_try = Some(glib::spawn_future_local(clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                glib::timeout_future(delay).await;
+                this.start();
+            }
+        )));
+        true
+    }
+
+    fn start(&self) {
+        self.set_wish(Wish::Connected);
         if self.imp().profiles.borrow().auto_select
             && self.imp().profiles.borrow().servers.len() > 1
         {
@@ -966,25 +1143,42 @@ impl ConnectionManager {
                 clone!(
                     #[weak(rename_to = this)]
                     self,
-                    move |fastest| {
-                        this.set_busy(false);
-                        if let Some(id) = fastest {
-                            this.select(&id);
-                        }
-                        this.connect_selected(at_login);
+                    move |mut fastest| {
+                        fastest.truncate(AUTOMATIC_CANDIDATES);
+                        this.open_session(&fastest);
                     }
                 ),
             );
             return;
         }
-        self.connect_selected(at_login);
+        self.connect_selected();
     }
 
-    fn connect_selected(&self, at_login: bool) {
+    fn connect_selected(&self) {
+        self.open_session(&[]);
+    }
+
+    /// Connects to the first of `fastest` that answers, or to the selected
+    /// server when none of them is left.
+    fn open_session(&self, fastest: &[String]) {
         let params = {
             let p = self.imp().profiles.borrow();
-            p.selected_entry().map(|entry| SessionParams {
-                server: entry.server.clone(),
+            let candidate = |entry: &ServerEntry| {
+                Arc::new(Candidate {
+                    id: entry.id.clone(),
+                    server: entry.server.clone(),
+                })
+            };
+            let mut candidates: Vec<_> = fastest
+                .iter()
+                .filter_map(|id| p.get(id).map(candidate))
+                .collect();
+            self.imp().choosing.set(!candidates.is_empty());
+            if candidates.is_empty() {
+                candidates.extend(p.selected_entry().map(candidate));
+            }
+            (!candidates.is_empty()).then(|| SessionParams {
+                candidates,
                 local_port: p.local_port,
                 route_preset: p.route_preset,
                 listed_domains: p.listed_domains.clone(),
@@ -992,16 +1186,16 @@ impl ConnectionManager {
                 dns: p.dns.clone(),
                 custom_rules: p.custom_rules.clone(),
                 config_override: p.config_override.clone(),
-                at_login,
             })
         };
         let Some(params) = params else {
-            self.imp().wish.set(Wish::Disconnected);
+            self.set_wish(Wish::Disconnected);
+            self.set_busy(false);
             self.set_status_text(gettext("Choose a server to connect"));
             return;
         };
 
-        self.imp().wish.set(Wish::Connected);
+        self.set_wish(Wish::Connected);
         self.set_busy(true);
         *self.imp().last_error.borrow_mut() = None;
         self.set_status_text(gettext("Connecting…"));
@@ -1013,7 +1207,8 @@ impl ConnectionManager {
         self.imp().session.set(session);
 
         let user_agent = obscure_core::user_agent(obscure_core::APP_VERSION);
-        runtime().spawn(actor(params, user_agent, ui_tx, cmd_rx));
+        let shown = self.imp().shown.subscribe();
+        runtime().spawn(actor(params, user_agent, ui_tx, cmd_rx, shown));
 
         glib::spawn_future_local(clone!(
             #[weak(rename_to = this)]
@@ -1031,23 +1226,22 @@ impl ConnectionManager {
                 }
                 // The actor is gone. Normally its last event already settled
                 // the state; if it panicked, don't leave the UI "connecting".
-                if this.imp().session.get() == session && (this.busy() || this.connected()) {
+                if this.imp().session.get() == session && this.session_active() {
                     this.push_log("connection engine stopped unexpectedly".into());
                     runtime().spawn(async {
                         let _ = SysProxy::new(paths::state_file()).restore().await;
                     });
-                    this.imp().wish.set(Wish::Disconnected);
-                    this.finish_session();
-                    this.set_status_text(gettext("Disconnected"));
+                    this.finish_session(gettext("Disconnected"));
                 }
             }
         ));
     }
 
     pub fn disconnect(&self) {
-        self.imp().wish.set(Wish::Disconnected);
+        self.imp().login.take();
+        self.set_wish(Wish::Disconnected);
         if !self.stop_session() && self.busy() {
-            // Still choosing the fastest server.
+            // Still choosing the fastest server, or waiting for the network.
             self.stop_latency_test();
             self.set_busy(false);
             self.set_status_text(gettext("Disconnected"));
@@ -1067,7 +1261,42 @@ impl ConnectionManager {
     }
 
     fn handle_event(&self, ev: UiEvent) {
+        let ending = self.imp().wish.get() != Wish::Connected;
         match ev {
+            UiEvent::Log(line) => self.push_log(line),
+            UiEvent::Disconnected => self.finish_session(gettext("Disconnected")),
+            UiEvent::Failed(err) => {
+                tracing::error!("connection failed: {err}");
+                self.push_log(format!("error: {err}"));
+                if ending {
+                    self.finish_session(gettext("Disconnected"));
+                } else if self.retry_login(&err) {
+                    *self.imp().cmd_tx.borrow_mut() = None;
+                    self.set_progress_visible(false);
+                    self.set_status_text(gettext("Connecting…"));
+                } else {
+                    let msg = error_message(&err);
+                    self.finish_session(msg.clone());
+                    self.report_failure(&gettext("Connection failed"), msg);
+                }
+            }
+            UiEvent::Progress(Progress::Done { version }) => {
+                self.set_progress_visible(false);
+                self.push_log(format!("Xray {version} installed"));
+                // The country list comes with it.
+                self.resolve_countries();
+            }
+            UiEvent::ProxyStuck => {
+                // The next session takes care of it.
+                if !matches!(
+                    self.imp().wish.get(),
+                    Wish::Reconnected | Wish::ConnectedAnew
+                ) {
+                    self.report_failure(&gettext("Disconnected"), stuck_proxy_message());
+                }
+            }
+            // Sent before the session heard that it has to end.
+            _ if ending => {}
             UiEvent::Progress(p) => match p {
                 Progress::Resolving => {
                     self.set_status_text(gettext("Preparing the connection engine…"));
@@ -1093,21 +1322,25 @@ impl ConnectionManager {
                 Progress::Extracting => {
                     self.set_status_text(gettext("Installing the connection engine…"))
                 }
-                Progress::Done { version } => {
-                    self.set_progress_visible(false);
-                    self.push_log(format!("Xray {version} installed"));
-                    // The country list comes with it.
-                    self.resolve_countries();
-                }
+                // Handled above.
+                Progress::Done { .. } => {}
             },
-            UiEvent::Log(line) => self.push_log(line),
-            UiEvent::Restarting(attempt) => {
+            UiEvent::Restarting { direct } => {
                 self.set_connected(false);
                 self.set_busy(true);
                 self.set_traffic_text(String::new());
-                self.set_status_text(gettext("Connecting…"));
-                self.push_log(format!("restarting core (attempt {attempt})"));
+                if !direct {
+                    self.set_status_text(gettext("Connecting…"));
+                } else if self.status_text() != direct_traffic_message() {
+                    self.set_status_text(direct_traffic_message());
+                    self.emit_by_name::<()>(
+                        "notification",
+                        &[&gettext("Disconnected"), &direct_traffic_message(), &false],
+                    );
+                }
             }
+            // Asked for before the window went away.
+            UiEvent::Traffic(_) if !*self.imp().shown.borrow() => {}
             UiEvent::Traffic(sample) => {
                 self.set_traffic_text(format!(
                     "↑ {} · ↓ {} · {}",
@@ -1116,14 +1349,26 @@ impl ConnectionManager {
                     format_bytes(sample.total.uplink + sample.total.downlink)
                 ));
             }
-            UiEvent::Starting => self.set_status_text(gettext("Connecting…")),
+            UiEvent::Starting { first: true } => self.set_status_text(gettext("Connecting…")),
+            UiEvent::Starting { first: false } => {
+                self.set_status_text(gettext("No answer. Trying another server…"));
+            }
             UiEvent::AwaitingPermission => {
                 self.set_status_text(gettext("Waiting for your permission…"));
             }
             UiEvent::Connected {
-                first,
+                used,
+                notify,
                 proxy_applied,
             } => {
+                if !self.holds(&used) {
+                    // Removed or changed while it was being tried.
+                    self.end_and(Wish::ConnectedAnew);
+                    return;
+                }
+                self.imp().login.take();
+                self.imp().choosing.set(false);
+                self.select(&used.id);
                 self.set_progress_visible(false);
                 self.set_busy(false);
                 self.set_connected(true);
@@ -1136,50 +1381,54 @@ impl ConnectionManager {
                     ApplyMode::LocalOnly => gettext("Connected · local proxy only"),
                     ApplyMode::Tunnel => gettext("Connected · all traffic through the tunnel"),
                 });
-                if first && proxy_applied {
+                if notify && proxy_applied {
                     self.emit_by_name::<()>(
                         "notification",
                         &[&gettext("Connected"), &self.selected_name(), &false],
                     );
-                } else if first {
+                } else if notify {
                     self.emit_by_name::<()>(
                         "notification",
                         &[&gettext("Connected"), &self.status_text(), &true],
                     );
                 }
             }
-            UiEvent::Disconnected => {
-                self.set_status_text(gettext("Disconnected"));
-                self.finish_session();
-            }
-            UiEvent::Failed(err) => {
-                let msg = error_message(&err);
-                tracing::error!("connection failed: {err}");
-                self.push_log(format!("error: {err}"));
-                if self.finish_session() {
-                    return;
-                }
-                self.imp().wish.set(Wish::Disconnected);
-                self.set_status_text(msg.clone());
-                self.report_failure(&gettext("Connection failed"), msg);
-            }
         }
     }
 
-    /// Settles the end of a session; `true` when the next one is starting.
-    fn finish_session(&self) -> bool {
+    fn holds(&self, candidate: &Candidate) -> bool {
+        self.imp()
+            .profiles
+            .borrow()
+            .get(&candidate.id)
+            .is_some_and(|e| unnamed(&e.server) == unnamed(&candidate.server))
+    }
+
+    /// Settles the end of a session and starts the next one if there is a wish
+    /// for it.
+    fn finish_session(&self, status: String) {
         *self.imp().cmd_tx.borrow_mut() = None;
         self.set_traffic_text(String::new());
         self.set_progress_visible(false);
         self.set_busy(false);
         self.set_connected(false);
-        let again = self.imp().wish.get() == Wish::Reconnected;
-        if again {
+        self.set_status_text(status);
+        match self.imp().wish.get() {
+            Wish::Disconnected => {}
+            // It ended by itself.
+            Wish::Connected => self.set_wish(Wish::Disconnected),
             // Same server: a settings change must not re-run the automatic
             // "fastest server" pick and switch servers.
-            self.connect_selected(false);
+            Wish::Reconnected => self.connect_selected(),
+            Wish::ConnectedAnew => self.start(),
         }
-        again
+    }
+}
+
+fn unnamed(server: &Server) -> Server {
+    Server {
+        name: String::new(),
+        ..server.clone()
     }
 }
 
@@ -1220,121 +1469,205 @@ fn str_to_mode(s: &str) -> Option<ApplyMode> {
 // ---------------------------------------------------------------------------
 // tokio side
 
-/// Owns the Xray process for one session. Ensures the core is installed,
-/// starts it, applies the system proxy, polls traffic stats, restarts the
-/// core with backoff if it dies, and always restores the system proxy on
-/// the way out.
+/// The proxy settings of the desktop during a session. Only the system proxy
+/// mode changes them.
+struct DesktopProxy<'a> {
+    settings: SysProxy,
+    /// `None` in the other modes.
+    port: Option<u16>,
+    on: bool,
+    ui: &'a async_channel::Sender<UiEvent>,
+}
+
+impl DesktopProxy<'_> {
+    /// Gives back what an earlier session left, so a failed connection never
+    /// leaves the desktop on a dead port and `turn_on` never saves our own
+    /// values as the user's.
+    async fn clear_leftovers(&mut self) {
+        self.turn_off().await;
+        let Some(port) = self.port else { return };
+        match self.settings.release_stray(port).await {
+            Ok(true) => self.log("leftover system proxy turned off".into()),
+            Ok(false) => {}
+            Err(e) => self.log(format!("cannot turn off the leftover system proxy: {e}")),
+        }
+    }
+
+    /// Returns `false` when the desktop refuses it, which is not fatal: the
+    /// local proxy works.
+    async fn turn_on(&mut self) -> bool {
+        let Some(port) = self.port else { return true };
+        if !self.on {
+            match self.settings.apply(port).await {
+                Ok(()) => self.on = true,
+                Err(e) => self.log(format!("system proxy not applied: {e}")),
+            }
+        }
+        self.on
+    }
+
+    /// Gives the desktop its own settings back. Returns `false` when it
+    /// refuses them.
+    async fn turn_off(&mut self) -> bool {
+        match self.settings.restore().await {
+            Ok(()) => self.on = false,
+            Err(e) => self.log(format!("restoring system proxy failed: {e}")),
+        }
+        !self.on
+    }
+
+    fn log(&self, line: String) {
+        tracing::warn!("{line}");
+        let _ = self.ui.send_blocking(UiEvent::Log(line));
+    }
+}
+
+/// Runs one session and leaves the desktop as it was.
 async fn actor(
     params: SessionParams,
     user_agent: String,
     ui: async_channel::Sender<UiEvent>,
     mut cmds: tokio::sync::mpsc::Receiver<Cmd>,
+    mut shown: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut proxy = DesktopProxy {
+        settings: SysProxy::new(paths::state_file()),
+        port: (params.apply_mode == ApplyMode::SystemProxy).then_some(params.local_port),
+        on: false,
+        ui: &ui,
+    };
+    proxy.clear_leftovers().await;
+    let outcome = run_session(&params, &user_agent, &mut proxy, &ui, &mut cmds, &mut shown).await;
+    if proxy.settings.is_dirty() {
+        let _ = ui.send_blocking(UiEvent::ProxyStuck);
+    }
+    let _ = ui.send_blocking(match outcome {
+        Ok(()) => UiEvent::Disconnected,
+        Err(e) => UiEvent::Failed(e),
+    });
+}
+
+/// Connects and keeps the connection until it is told to stop, or cannot any
+/// more.
+///
+/// The settings of the desktop change only between the parts that a stop can
+/// cancel: a change dropped halfway would race with the one that undoes it.
+async fn run_session(
+    params: &SessionParams,
+    user_agent: &str,
+    proxy: &mut DesktopProxy<'_>,
+    ui: &async_channel::Sender<UiEvent>,
+    cmds: &mut tokio::sync::mpsc::Receiver<Cmd>,
+    shown: &mut tokio::sync::watch::Receiver<bool>,
+) -> obscure_core::Result<()> {
     let send = |ev: UiEvent| {
         let _ = ui.send_blocking(ev);
     };
-    let manager = CoreManager::new(paths::core_dir(), &user_agent);
+    let manager = CoreManager::new(paths::core_dir(), user_agent);
     let supervisor = core_supervisor();
-    let sysproxy = SysProxy::new(paths::state_file());
-    let system_proxy = params.apply_mode == ApplyMode::SystemProxy;
-
-    // Before the setup, so a failed connection never leaves the desktop on a
-    // dead port and `apply` never saves our own values as the user's.
-    if system_proxy {
-        restore_proxy(&sysproxy, &ui).await;
-        match sysproxy.release_stray(params.local_port).await {
-            Ok(true) => send(UiEvent::Log("leftover system proxy turned off".into())),
-            Ok(false) => {}
-            Err(e) => send(UiEvent::Log(format!(
-                "cannot turn off the leftover system proxy: {e}"
-            ))),
-        }
-    }
-
-    // Everything up to "connected" can be cancelled: dropping the future
-    // kills a half-started core (`kill_on_drop`) and the polkit prompt.
-    let setup = setup_with_patience(&params, &manager, &supervisor, &ui);
+    // Dropping the future kills a half-started core (`kill_on_drop`) and the
+    // polkit prompt.
     let ready = tokio::select! {
-        r = setup => r,
-        _ = cmds.recv() => {
-            send(UiEvent::Disconnected);
-            return;
-        }
+        r = setup_session(params, &manager, &supervisor, ui) => r,
+        _ = cmds.recv() => return Ok(()),
     };
     // After the setup: in tunnel mode a download already running would lose its
     // connection to the route change. A failed setup needs the updates more.
     tokio::spawn(refresh_engine(manager, ui.downgrade()));
-    let Ready { mut core, setup } = match ready {
-        Ok(r) => r,
-        Err(e) => {
-            send(UiEvent::Failed(e));
-            return;
-        }
-    };
-    // Only for a server that answers, and outside the cancellable setup:
-    // dropping `apply` halfway would leave its writes racing with the restore.
-    let mut proxy_applied = true;
-    if system_proxy && let Err(e) = sysproxy.apply(params.local_port).await {
-        // Not fatal: the local proxy works.
-        tracing::warn!("system proxy not applied: {e}");
-        send(UiEvent::Log(format!("system proxy not applied: {e}")));
-        proxy_applied = false;
-    }
-    send(UiEvent::Connected {
-        first: true,
-        proxy_applied,
-    });
+    let mut running = ready?;
 
-    let mut stats = StatsClient::new(setup.api_port).ok();
-    let mut meter = RateMeter::default();
     let mut policy = RestartPolicy::default();
-    let mut started_at = tokio::time::Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut notify = true;
+    let outcome = 'session: loop {
+        let proxy_applied = proxy.turn_on().await;
+        send(UiEvent::Connected {
+            used: running.candidate.clone(),
+            notify,
+            proxy_applied,
+        });
+        let connected_at = tokio::time::Instant::now();
+        let Some(mut failure) = watch_core(&mut running, cmds, ui, shown).await else {
+            break Ok(());
+        };
+        if connected_at.elapsed() > Duration::from_secs(60) {
+            policy.reset();
+        }
+        // The desktop keeps the proxy for a first restart, usually over in a
+        // moment. After that it has to work without us.
+        let mut direct = false;
+        let candidate = running.candidate.clone();
+        running = loop {
+            let Some(delay) = policy.next_delay() else {
+                break 'session Err(failure);
+            };
+            let reason = failure.to_string();
+            let reason = reason.lines().next().unwrap_or_default();
+            send(UiEvent::Log(format!(
+                "{reason} restarting in {delay:?} (attempt {})",
+                policy.attempts()
+            )));
+            send(UiEvent::Restarting { direct });
+            let restart = async {
+                tokio::time::sleep(delay).await;
+                start_core(&supervisor, params, &candidate, ANSWER_TIMEOUT, ui).await
+            };
+            let restarted = tokio::select! {
+                r = restart => r,
+                _ = cmds.recv() => break 'session Ok(()),
+            };
+            match restarted {
+                Ok(running) => break running,
+                Err(e) => failure = e,
+            }
+            direct |= proxy.on && proxy.turn_off().await;
+        };
+        notify = direct;
+    };
 
-    let outcome = loop {
+    proxy.turn_off().await;
+    running.core.stop().await;
+    outcome
+}
+
+/// Passes on what the core tells until it ends, which it returns, or until
+/// the session is told to stop.
+async fn watch_core(
+    running: &mut Running,
+    cmds: &mut tokio::sync::mpsc::Receiver<Cmd>,
+    ui: &async_channel::Sender<UiEvent>,
+    shown: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<Error> {
+    let mut stats = StatsClient::new(running.api_port).ok();
+    let mut meter = RateMeter::default();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
         tokio::select! {
-            cmd = cmds.recv() => match cmd {
-                Some(Cmd::Stop) | None => break Ok(()),
-            },
-            Some(CoreEvent::Log(line)) = core.events.recv() => send(UiEvent::Log(line)),
-            _ = tick.tick() => {
-                if let Some(status) = core.check_exit() {
-                    if started_at.elapsed() > Duration::from_secs(60) {
-                        policy.reset();
-                    }
-                    let output = drain_log(&mut core, &ui);
-                    let crash = Error::CoreExited { status, output };
-                    let restarted = tokio::select! {
-                        r = restart_core(&supervisor, &setup, &params, &mut policy, crash, &ui) => r,
-                        _ = cmds.recv() => break Ok(()),
-                    };
-                    match restarted {
-                        Ok(c) => core = c,
-                        Err(e) => break Err(e),
-                    }
-                    started_at = tokio::time::Instant::now();
-                    meter = RateMeter::default();
-                    send(UiEvent::Connected { first: false, proxy_applied });
-                    continue;
+            _ = cmds.recv() => return None,
+            event = running.core.next_event() => match event {
+                CoreEvent::Log(line) => {
+                    let _ = ui.send_blocking(UiEvent::Log(line));
                 }
+                // The log has its last words.
+                CoreEvent::Exited(status) => {
+                    return Some(Error::CoreExited { status, output: String::new() });
+                }
+            },
+            Ok(()) = shown.changed() => {
+                meter = RateMeter::default();
+                tick.reset_immediately();
+            }
+            _ = tick.tick(), if *shown.borrow() => {
                 // Bounded so a stuck stats call never delays Stop.
                 if let Some(client) = stats.as_mut()
                     && let Ok(Ok(traffic)) =
                         tokio::time::timeout(Duration::from_millis(800), client.proxy_traffic()).await
+                    && let Some(sample) = meter.update(traffic)
                 {
-                    send(UiEvent::Traffic(meter.update(traffic)));
+                    let _ = ui.send_blocking(UiEvent::Traffic(sample));
                 }
             }
         }
-    };
-
-    if system_proxy {
-        restore_proxy(&sysproxy, &ui).await;
-    }
-    core.stop().await;
-    match outcome {
-        Ok(()) => send(UiEvent::Disconnected),
-        Err(e) => send(UiEvent::Failed(e)),
     }
 }
 
@@ -1363,52 +1696,61 @@ async fn refresh_engine(manager: CoreManager, ui: async_channel::WeakSender<UiEv
     }
 }
 
-/// What every start of the core in a session shares.
-struct Setup {
-    api_port: u16,
-    /// `None` with the user's own configuration, which has no such inbounds.
-    probe_ports: Option<[u16; TARGETS.len()]>,
-    cfg_path: std::path::PathBuf,
-}
-
-struct Ready {
+/// A core whose server answers.
+struct Running {
+    candidate: Arc<Candidate>,
     core: RunningCore,
-    setup: Setup,
+    /// Where it tells the traffic.
+    api_port: u16,
 }
 
-/// At login the network may still be missing: the restart policy says how
-/// often to try again.
-async fn setup_with_patience(
+/// The ports only the app and the core know.
+struct InternalPorts {
+    api: u16,
+    /// `None` with the user's own configuration, which has no such inbounds.
+    probe: Option<[u16; TARGETS.len()]>,
+    /// Kept from other programs until the core listens.
+    _held: Vec<tokio::net::TcpSocket>,
+}
+
+/// Writes the configuration of the session, with ports that are free now.
+fn write_session_config(
     params: &SessionParams,
-    manager: &CoreManager,
-    supervisor: &Supervisor,
-    ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<Ready> {
-    let mut policy = RestartPolicy::default();
-    loop {
-        let result = setup_session(params, manager, supervisor, ui).await;
-        let offline = matches!(
-            result,
-            Err(Error::NoAnswer | Error::Http(_) | Error::GeoMissing { .. })
-        );
-        if !(params.at_login && offline) {
-            return result;
+    server: &Server,
+) -> obscure_core::Result<InternalPorts> {
+    let ([api, first, second], held) = free_ports()?;
+    let mut probe = None;
+    let config = match &params.config_override {
+        Some(raw) => with_api(raw, api)?,
+        None => {
+            probe = Some([first, second]);
+            let mut opts = ConfigOptions::new(server);
+            opts.local_port = params.local_port;
+            opts.route_preset = params.route_preset;
+            opts.listed_domains = &params.listed_domains;
+            opts.dns = &params.dns;
+            opts.api_port = Some(api);
+            opts.probe_ports = probe;
+            opts.tunnel = params.apply_mode == ApplyMode::Tunnel;
+            opts.custom_rules = &params.custom_rules;
+            build(&opts)
         }
-        let Some(delay) = policy.next_delay() else {
-            return result;
-        };
-        tokio::time::sleep(delay).await;
-    }
+    };
+    write_config(&paths::runtime_config_file(), &config)?;
+    Ok(InternalPorts {
+        api,
+        probe,
+        _held: held,
+    })
 }
 
-/// Installs or upgrades the core, writes the config, gets tunnel permission
-/// and starts Xray.
+/// Installs or upgrades the core, gets tunnel permission and starts Xray.
 async fn setup_session(
     params: &SessionParams,
     manager: &CoreManager,
     supervisor: &Supervisor,
     ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<Ready> {
+) -> obscure_core::Result<Running> {
     let send = |ev: UiEvent| {
         let _ = ui.send_blocking(ev);
     };
@@ -1419,28 +1761,10 @@ async fn setup_session(
         })
         .await?;
 
-    let [api_port, first, second] = free_ports()?;
-    let tunnel = params.apply_mode == ApplyMode::Tunnel;
-    let mut probe_ports = None;
-    let cfg = match &params.config_override {
-        Some(raw) => with_api(raw, api_port)?,
-        None => {
-            probe_ports = Some([first, second]);
-            let mut opts = ConfigOptions::new(&params.server);
-            opts.local_port = params.local_port;
-            opts.route_preset = params.route_preset;
-            opts.listed_domains = &params.listed_domains;
-            opts.dns = &params.dns;
-            opts.api_port = Some(api_port);
-            opts.probe_ports = probe_ports;
-            opts.tunnel = tunnel;
-            opts.custom_rules = &params.custom_rules;
-            build(&opts)
-        }
-    };
+    // An upgrade is judged by this configuration; the core gets its own.
+    let best = params.candidates.first().ok_or(Error::NoAnswer)?;
+    write_session_config(params, &best.server)?;
     let cfg_path = paths::runtime_config_file();
-    write_config(&cfg_path, &cfg)?;
-
     match manager.adopt_upgrade(&cfg_path).await {
         Ok(Some(Adoption::Adopted(version))) => {
             send(UiEvent::Log(format!("Xray {version} installed")));
@@ -1455,7 +1779,7 @@ async fn setup_session(
     // Tunnel mode: the binary needs file capabilities. Ask once through
     // polkit; a core update replaces the binary, so this is re-checked on
     // every connection.
-    if tunnel {
+    if params.apply_mode == ApplyMode::Tunnel {
         // Stable cores older than 26.7.11 create the interface but never set
         // routes: the tunnel would "connect" and carry nothing. Upgrade first.
         let ui_progress = ui.clone();
@@ -1487,26 +1811,40 @@ async fn setup_session(
         }
     }
 
-    let setup = Setup {
-        api_port,
-        probe_ports,
-        cfg_path,
-    };
-    send(UiEvent::Starting);
-    let core = start_core(supervisor, &setup, params, ui).await?;
-    Ok(Ready { core, setup })
+    let last = params.candidates.len() - 1;
+    for (i, candidate) in params.candidates.iter().enumerate() {
+        send(UiEvent::Starting { first: i == 0 });
+        let timeout = if i == last {
+            ANSWER_TIMEOUT
+        } else {
+            CANDIDATE_TIMEOUT
+        };
+        match start_core(supervisor, params, candidate, timeout, ui).await {
+            Err(Error::NoAnswer) if i < last => {}
+            result => return result,
+        }
+    }
+    Err(Error::NoAnswer)
 }
 
 /// Starts the core and makes sure the server answers through it.
 async fn start_core(
     supervisor: &Supervisor,
-    setup: &Setup,
     params: &SessionParams,
+    candidate: &Arc<Candidate>,
+    timeout: Duration,
     ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<RunningCore> {
-    let mut core = supervisor.start(&setup.cfg_path, params.local_port).await?;
-    let Err(e) = wait_until_usable(setup, params).await else {
-        return Ok(core);
+) -> obscure_core::Result<Running> {
+    let ports = write_session_config(params, &candidate.server)?;
+    let mut core = supervisor
+        .start(&paths::runtime_config_file(), params.local_port)
+        .await?;
+    let Err(e) = wait_until_usable(params, ports.probe, timeout).await else {
+        return Ok(Running {
+            candidate: candidate.clone(),
+            core,
+            api_port: ports.api,
+        });
     };
     let exited = core.check_exit();
     let output = drain_log(&mut core, ui);
@@ -1517,42 +1855,23 @@ async fn start_core(
     })
 }
 
-async fn wait_until_usable(setup: &Setup, params: &SessionParams) -> obscure_core::Result<()> {
+async fn wait_until_usable(
+    params: &SessionParams,
+    probe_ports: Option<[u16; TARGETS.len()]>,
+    timeout: Duration,
+) -> obscure_core::Result<()> {
     let tunnel = params.apply_mode == ApplyMode::Tunnel;
     if tunnel {
         wait_until_routed(TUN_NAME, ROUTE_TIMEOUT).await?;
     }
-    match setup.probe_ports {
-        Some(ports) => wait_for_answer(&local_addresses(ports), ANSWER_TIMEOUT).await,
+    match probe_ports {
+        Some(ports) => wait_for_answer(&local_addresses(ports), timeout).await,
         // With the tunnel up, any connection goes through it.
-        None if tunnel => wait_for_answer(&TARGETS, ANSWER_TIMEOUT)
+        None if tunnel => wait_for_answer(&TUNNEL_TARGETS, timeout)
             .await
             .map_err(|_| Error::StartTimeout("tunnel: no traffic passes".into())),
         None => Ok(()),
     }
-}
-
-/// Starts the core again after `failure`, until it works or `policy` gives up.
-async fn restart_core(
-    supervisor: &Supervisor,
-    setup: &Setup,
-    params: &SessionParams,
-    policy: &mut RestartPolicy,
-    mut failure: Error,
-    ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<RunningCore> {
-    while let Some(delay) = policy.next_delay() {
-        let reason = failure.to_string();
-        let reason = reason.lines().next().unwrap_or_default();
-        let _ = ui.send_blocking(UiEvent::Log(format!("{reason} restarting in {delay:?}")));
-        let _ = ui.send_blocking(UiEvent::Restarting(policy.attempts()));
-        tokio::time::sleep(delay).await;
-        match start_core(supervisor, setup, params, ui).await {
-            Ok(core) => return Ok(core),
-            Err(e) => failure = e,
-        }
-    }
-    Err(failure)
 }
 
 /// Passes on the lines of a core that is gone or about to be, and returns them.
@@ -1576,14 +1895,6 @@ async fn fetch_subscription(url: String) -> Result<Fetched, Error> {
         Ok(Err(Error::Http(e))) if !e.is_timeout() => Err(Error::Subscription(e.to_string())),
         Ok(result) => result,
         Err(e) => Err(Error::Subscription(e.to_string())),
-    }
-}
-
-/// Restores the system proxy if a backup exists (no-op otherwise).
-async fn restore_proxy(sysproxy: &SysProxy, ui: &async_channel::Sender<UiEvent>) {
-    if let Err(e) = sysproxy.restore().await {
-        tracing::error!("restoring system proxy failed: {e}");
-        let _ = ui.send_blocking(UiEvent::Log(format!("restoring system proxy failed: {e}")));
     }
 }
 
@@ -1627,6 +1938,16 @@ fn helper_path() -> std::path::PathBuf {
         return build.to_path_buf();
     }
     installed
+}
+
+fn direct_traffic_message() -> String {
+    gettext("Trying to connect again. Until then, sites open without the protected connection.")
+}
+
+fn stuck_proxy_message() -> String {
+    gettext(
+        "The system proxy could not be turned off, so sites may not open. Turn it off in the network settings of your system.",
+    )
 }
 
 fn load_problem_message(problem: LoadProblem) -> String {

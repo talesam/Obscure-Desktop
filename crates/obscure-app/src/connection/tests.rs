@@ -9,8 +9,9 @@ use obscure_core::links::parse_link;
 use super::*;
 
 /// Stands for Xray: listens on every inbound of the configuration. The probe
-/// inbounds answer while the file `server-answers` exists next to it, and
-/// nothing listens while `stuck` does.
+/// inbounds answer while the file `server-answers` exists next to it, unless
+/// the server's port has a `silent-` file. Nothing
+/// listens while `stuck` does, and it ends at once while `broken` does.
 const FAKE_CORE: &str = r#"#!/bin/bash
 [ "$2" = -test ] && exit 0
 exec -a "$0" python3 -c '
@@ -20,25 +21,35 @@ signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
 signal.alarm(120)
 home = os.path.dirname(sys.argv[2])
 config = json.load(open(sys.argv[1]))
+server = config["outbounds"][0]["settings"]["port"]
 with open(home + "/starts", "a") as starts:
-    starts.write("%s\n" % config["outbounds"][0]["settings"]["port"])
+    starts.write("%s\n" % server)
+silent = os.path.exists("%s/silent-%s" % (home, server))
+if os.path.exists(home + "/broken"):
+    sys.exit(1)
 if os.path.exists(home + "/stuck"):
     signal.pause()
 def greet(conn):
-    if conn.recv(1) and os.path.exists(home + "/server-answers"):
-        conn.sendall(b"x")
+    if conn.recv(1) and not silent and os.path.exists(home + "/server-answers"):
+        conn.sendall(b"\x15")
     else:
         conn.recv(1 << 16) and conn.recv(1)
-def serve(inbound):
+def serve(tag, port):
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", inbound["port"]))
+    s.bind(("127.0.0.1", port))
     s.listen(64)
     while True:
         conn = s.accept()[0]
-        if inbound["tag"].startswith("probe"):
+        if tag == "api":
+            conn.close()
+            with open(home + "/traffic-asked", "a") as asked:
+                asked.write("x")
+        elif tag.startswith("probe"):
             threading.Thread(target=greet, args=(conn,), daemon=True).start()
-threads = [threading.Thread(target=serve, args=(i,)) for i in config["inbounds"]]
+ports = [(i["tag"], i["port"]) for i in config["inbounds"]]
+ports.append(("api", int(config["api"]["listen"].split(":")[1])))
+threads = [threading.Thread(target=serve, args=p) for p in ports]
 [t.start() for t in threads]
 [t.join() for t in threads]
 ' "$3" "$0"
@@ -62,7 +73,13 @@ fn in_own_home<F: Future<Output = ()>>(name: &str, scenario: impl FnOnce(Fixture
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CACHE_HOME", home.join("cache"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", home.join("bin").display()),
+        )
         .env("GSETTINGS_BACKEND", "memory")
+        // The network of this computer has no say in a test.
+        .env("GIO_USE_NETWORK_MONITOR", "base")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .status()
         .unwrap();
@@ -72,6 +89,13 @@ fn in_own_home<F: Future<Output = ()>>(name: &str, scenario: impl FnOnce(Fixture
 
 struct Fixture {
     home: PathBuf,
+}
+
+/// What the desktop does with its proxy; `auto` before the app touches it.
+fn desktop_proxy() -> String {
+    gio::Settings::new("org.gnome.system.proxy")
+        .string("mode")
+        .into()
 }
 
 impl Fixture {
@@ -94,7 +118,9 @@ impl Fixture {
             .unwrap();
         self.server_answers(true);
 
-        let [local_port] = free_ports().unwrap();
+        let ([local_port], held) = free_ports().unwrap();
+        // Until the test ends, so no other one gets it.
+        std::mem::forget(held);
         let mut profiles = Profiles::default();
         profiles.apply_mode = ApplyMode::LocalOnly;
         profiles.local_port = local_port;
@@ -109,13 +135,50 @@ impl Fixture {
         ConnectionManager::new()
     }
 
+    /// As [`Fixture::manager`], for a desktop that has a proxy of its own.
+    fn system_proxy_manager(&self, ports: &[u16]) -> ConnectionManager {
+        gio::Settings::new("org.gnome.system.proxy")
+            .set_string("mode", "auto")
+            .unwrap();
+        let m = self.manager(ports);
+        m.set_apply_mode_from_ui("system_proxy");
+        m
+    }
+
+    /// Adds a `kwriteconfig6` that refuses every change while `locked`.
+    fn lock_kde(&self, locked: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.home.join("bin");
+        let config = self.home.join("config/kioslaverc");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("kwriteconfig6");
+        let text = if locked {
+            "#!/bin/sh\nexit 1\n".to_owned()
+        } else {
+            format!(
+                r#"#!/bin/sh
+[ ! -e '{rc}' ] || sed -i "/^$6=/d" '{rc}'
+[ "$7" = --delete ] || printf '[%s]\n%s=%s\n' "$4" "$6" "$7" >> '{rc}'
+"#,
+                rc = config.display()
+            )
+        };
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     fn core(&self) -> PathBuf {
         self.home.join("data/obscure/core")
     }
 
     fn server_answers(&self, answers: bool) {
-        let mark = self.core().join("server-answers");
-        if answers {
+        self.mark("server-answers", answers);
+    }
+
+    /// See [`FAKE_CORE`].
+    fn mark(&self, name: &str, present: bool) {
+        let mark = self.core().join(name);
+        if present {
             std::fs::write(mark, "").unwrap();
         } else {
             std::fs::remove_file(mark).unwrap();
@@ -159,6 +222,17 @@ fn until(seconds: u64, met: impl Fn() -> bool) -> impl Future<Output = ()> {
     }
 }
 
+/// The body of each notification, as they come.
+fn notifications(m: &ConnectionManager) -> std::rc::Rc<RefCell<Vec<String>>> {
+    let told = std::rc::Rc::<RefCell<Vec<String>>>::default();
+    let list = told.clone();
+    m.connect_local("notification", false, move |values| {
+        list.borrow_mut().push(values[2].get().unwrap());
+        None
+    });
+    told
+}
+
 async fn pause(ms: u64) {
     glib::timeout_future(Duration::from_millis(ms)).await;
 }
@@ -198,6 +272,48 @@ fn disconnect_cancels_pending_reconnect() {
         assert!(idle(&m));
         assert_eq!(m.status_text(), gettext("Disconnected"));
         assert_eq!(t.starts(), [1001]);
+    });
+}
+
+#[test]
+fn toggle_while_disconnecting_connects() {
+    in_own_home("toggle_while_disconnecting_connects", async |t| {
+        let m = t.manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        m.toggle();
+        m.toggle();
+        until(10, || t.starts().len() == 2 && m.connected()).await;
+        // And back, however often.
+        m.toggle();
+        m.toggle();
+        m.toggle();
+        until(10, || idle(&m)).await;
+        pause(1000).await;
+        assert!(idle(&m));
+        assert_eq!(t.starts(), [1001, 1001]);
+    });
+}
+
+#[test]
+fn late_events_stay_unseen() {
+    in_own_home("late_events_stay_unseen", async |t| {
+        let m = t.manager(&[1001]);
+        let told = notifications(&m);
+        // The engine is ready before the main loop hears of it.
+        m.connect();
+        while t.starts().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        m.disconnect();
+        let shown = m.clone();
+        until(10, || {
+            assert!(!shown.connected());
+            !shown.busy()
+        })
+        .await;
+        assert_eq!(told.borrow().len(), 0, "{told:?}");
     });
 }
 
@@ -271,18 +387,261 @@ fn login_waits_for_network() {
 }
 
 #[test]
+fn network_at_login_chooses_again() {
+    in_own_home("network_at_login_chooses_again", async |t| {
+        let ([dead, later], held) = free_ports().unwrap();
+        let m = t.manager(&[dead, later]);
+        t.mark(&format!("silent-{dead}"), true);
+        m.set_auto_select_from_ui(true);
+        m.connect_at_login();
+        until(5, || !t.starts().is_empty()).await;
+        let _up = TcpListener::bind(("127.0.0.1", later)).unwrap();
+        m.network_changed(false);
+        m.network_changed(true);
+        until(10, || m.connected()).await;
+        assert_eq!(t.starts(), [dead, later]);
+        m.shutdown();
+        drop(held);
+    });
+}
+
+#[test]
+fn network_at_login_starts_over_once() {
+    in_own_home("network_at_login_starts_over_once", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        until(5, || !t.starts().is_empty()).await;
+        for _ in 0..3 {
+            m.network_changed(false);
+            m.network_changed(true);
+            until(5, || t.starts().len() == 2).await;
+        }
+        pause(3000).await;
+        assert_eq!(t.starts().len(), 2);
+        m.disconnect();
+        until(5, || idle(&m)).await;
+    });
+}
+
+#[test]
+fn late_network_still_connects_login() {
+    in_own_home("late_network_still_connects_login", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        if let Some(login) = m.imp().login.borrow_mut().as_mut() {
+            login.policy.max_restarts = 0;
+        }
+        until(20, || idle(&m)).await;
+        assert!(m.last_error().is_some());
+        t.server_answers(true);
+        m.network_changed(false);
+        m.network_changed(true);
+        until(5, || m.connected()).await;
+        m.shutdown();
+    });
+}
+
+#[test]
+fn network_respects_disconnect() {
+    in_own_home("network_respects_disconnect", async |t| {
+        let m = t.manager(&[1001]);
+        t.server_answers(false);
+        m.connect_at_login();
+        until(5, || !t.starts().is_empty()).await;
+        m.disconnect();
+        m.network_changed(false);
+        m.network_changed(true);
+        until(5, || idle(&m)).await;
+        pause(1000).await;
+        assert!(idle(&m));
+        assert_eq!(t.starts().len(), 1);
+    });
+}
+
+#[test]
+fn unseen_traffic_is_not_asked() {
+    in_own_home("unseen_traffic_is_not_asked", async |t| {
+        let m = t.manager(&[1001]);
+        let asked = || std::fs::read(t.core().join("traffic-asked")).map_or(0, |a| a.len());
+        m.connect();
+        until(10, || m.connected()).await;
+        pause(2500).await;
+        assert_eq!(asked(), 0);
+        m.set_shown(true);
+        until(5, || asked() > 1).await;
+        m.set_shown(false);
+        pause(500).await;
+        let before = asked();
+        pause(2500).await;
+        assert_eq!(asked(), before);
+        m.shutdown();
+    });
+}
+
+#[test]
 fn disconnect_during_core_restart() {
     in_own_home("disconnect_during_core_restart", async |t| {
         let m = t.manager(&[1001]);
         m.connect();
         until(10, || m.connected()).await;
-        std::fs::write(t.core().join("stuck"), "").unwrap();
+        t.mark("stuck", true);
         t.kill_core();
         until(10, || t.starts().len() == 2).await;
         pause(500).await;
         m.disconnect();
         until(2, || idle(&m)).await;
         assert_eq!(m.last_error(), None);
+    });
+}
+
+#[test]
+fn restart_leaves_taken_ports() {
+    in_own_home("restart_leaves_taken_ports", async |t| {
+        let m = t.manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        let config = std::fs::read(paths::runtime_config_file()).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        t.kill_core();
+        pause(300).await;
+        // Another program takes the ports of the probe meanwhile.
+        let taken: Vec<TcpListener> = config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["tag"].as_str().unwrap().starts_with("probe"))
+            .map(|i| TcpListener::bind(("127.0.0.1", i["port"].as_u64().unwrap() as u16)).unwrap())
+            .collect();
+        assert_eq!(taken.len(), TARGETS.len());
+        until(10, || t.starts().len() == 2 && m.connected()).await;
+        m.shutdown();
+    });
+}
+
+#[test]
+fn desktop_proxy_follows_connection() {
+    in_own_home("desktop_proxy_follows_connection", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        t.server_answers(false);
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        pause(500).await;
+        assert_eq!(desktop_proxy(), "auto");
+        t.server_answers(true);
+        until(10, || m.connected()).await;
+        assert_eq!(desktop_proxy(), "manual");
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn quick_restart_keeps_desktop_proxy() {
+    in_own_home("quick_restart_keeps_desktop_proxy", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        let told = notifications(&m);
+        t.kill_core();
+        let kept = || {
+            assert_eq!(desktop_proxy(), "manual");
+            t.starts().len() == 2 && m.connected()
+        };
+        until(10, kept).await;
+        assert_eq!(told.borrow().len(), 0, "{told:?}");
+        m.shutdown();
+        assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn failed_restart_frees_the_desktop() {
+    in_own_home("failed_restart_frees_the_desktop", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        let told = notifications(&m);
+        t.mark("broken", true);
+        t.kill_core();
+        until(10, || t.starts().len() == 2).await;
+        until(2, || desktop_proxy() == "auto").await;
+        until(1, || m.status_text() == direct_traffic_message()).await;
+        assert!(m.wanted() && !m.connected());
+        assert_eq!(*told.borrow(), [direct_traffic_message()]);
+        t.mark("broken", false);
+        until(10, || m.connected()).await;
+        assert_eq!(desktop_proxy(), "manual");
+        assert_eq!(told.borrow().len(), 2, "{told:?}");
+
+        // The same again, given up by the person this time.
+        t.mark("broken", true);
+        t.kill_core();
+        until(10, || desktop_proxy() == "auto").await;
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn lost_connection_frees_the_desktop() {
+    in_own_home("lost_connection_frees_the_desktop", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        t.mark("broken", true);
+        t.kill_core();
+        until(20, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
+        assert!(m.last_error().is_some());
+        assert_eq!(t.starts().len(), 4);
+    });
+}
+
+#[test]
+fn disconnect_in_first_restart_frees_the_desktop() {
+    in_own_home("disconnect_in_first_restart_frees_the_desktop", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        t.mark("stuck", true);
+        t.kill_core();
+        until(10, || t.starts().len() == 2).await;
+        assert_eq!(desktop_proxy(), "manual");
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn stuck_proxy_is_told_and_retried() {
+    in_own_home("stuck_proxy_is_told_and_retried", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        let left = SysProxy::new(paths::state_file());
+        t.lock_kde(false);
+        m.connect();
+        until(10, || m.connected()).await;
+        let told = notifications(&m);
+        t.lock_kde(true);
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(*told.borrow(), [stuck_proxy_message()]);
+        assert_eq!(m.last_error(), Some(stuck_proxy_message()));
+        assert!(left.is_dirty());
+
+        // At the next start of the program, and with any other mode.
+        assert!(!m.recover_from_crash());
+        assert_eq!(m.take_startup_warning(), Some(stuck_proxy_message()));
+        t.lock_kde(false);
+        m.set_apply_mode_from_ui("local_only");
+        m.connect();
+        until(10, || m.connected()).await;
+        assert!(!left.is_dirty());
+        m.shutdown();
     });
 }
 
@@ -317,6 +676,97 @@ fn automatic_finds_server_behind_dead_ones() {
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(t.starts(), [live_port]);
         assert!(!m.testing());
+        m.shutdown();
+    });
+}
+
+/// Servers that all accept connections, as a list of ports.
+fn live_servers<const N: usize>() -> ([u16; N], impl Sized) {
+    let listeners = [(); N].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+    (ports, listeners)
+}
+
+#[test]
+fn automatic_passes_over_silent_servers() {
+    in_own_home("automatic_passes_over_silent_servers", async |t| {
+        let (ports, _held) = live_servers::<3>();
+        let m = t.manager(&ports);
+        t.mark(&format!("silent-{}", ports[0]), true);
+        t.mark(&format!("silent-{}", ports[1]), true);
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        let first = server_id(&m, 0);
+        until(20, || {
+            if m.connected() {
+                return true;
+            }
+            assert_eq!(m.profiles().selected.as_ref(), Some(&first));
+            false
+        })
+        .await;
+        assert_eq!(t.starts().last(), Some(&ports[2]));
+        assert_eq!(m.profiles().selected, Some(server_id(&m, 2)));
+        assert_eq!(m.selected_name(), ports[2].to_string());
+        // A crash keeps the server that answered.
+        t.kill_core();
+        let before = t.starts().len();
+        until(10, || t.starts().len() > before && m.connected()).await;
+        assert_eq!(t.starts().last(), Some(&ports[2]));
+        m.shutdown();
+    });
+}
+
+#[test]
+fn silent_servers_leave_the_choice_alone() {
+    in_own_home("silent_servers_leave_the_choice_alone", async |t| {
+        let (ports, _held) = live_servers::<2>();
+        let m = t.manager(&ports);
+        t.server_answers(false);
+        m.select_server(&server_id(&m, 1));
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        until(30, || idle(&m)).await;
+        assert_eq!(m.last_error(), Some(error_message(&Error::NoAnswer)));
+        assert_eq!(m.profiles().selected, Some(server_id(&m, 1)));
+        assert_eq!(t.starts().len(), 2);
+    });
+}
+
+#[test]
+fn settings_changed_while_choosing_choose_again() {
+    in_own_home("settings_changed_while_choosing_choose_again", async |t| {
+        let (ports, _held) = live_servers::<2>();
+        let m = t.manager(&ports);
+        t.mark(&format!("silent-{}", ports[0]), true);
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        m.set_route_preset_from_ui("all");
+        until(20, || !m.busy() && m.connected()).await;
+        assert_eq!(m.selected_name(), ports[1].to_string());
+        m.shutdown();
+    });
+}
+
+#[test]
+fn server_removed_while_tried_is_left() {
+    in_own_home("server_removed_while_tried_is_left", async |t| {
+        let (ports, _held) = live_servers::<3>();
+        let m = t.manager(&ports);
+        t.server_answers(false);
+        m.set_auto_select_from_ui(true);
+        // The chosen one is not the first to be tried.
+        m.select_server(&server_id(&m, 2));
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        let tried = t.starts()[0];
+        let row = m.profiles().servers;
+        let row = row.iter().find(|e| e.server.port == tried).unwrap();
+        m.remove_server(&row.id);
+        t.server_answers(true);
+        until(20, || !m.busy() && m.connected()).await;
+        assert_ne!(t.starts().last(), Some(&tried));
         m.shutdown();
     });
 }
