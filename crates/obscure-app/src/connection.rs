@@ -26,6 +26,7 @@ use obscure_core::supervisor::{CoreEvent, RestartPolicy, RunningCore, Supervisor
 use obscure_core::sysproxy::SysProxy;
 use obscure_core::tun::{CapStatus, capabilities, grant, wait_until_routed};
 use obscure_core::{Error, paths};
+use tokio::time::MissedTickBehavior;
 
 use crate::humanize::error_message;
 use crate::list_model;
@@ -193,7 +194,7 @@ mod imp {
         /// `local_only`, `system_proxy` or `tunnel` (mirrors ApplyMode).
         #[property(get, set)]
         pub apply_mode: RefCell<String>,
-        /// "↑ 1.2 kB/s · ↓ 3.4 MB/s · 12 MB" while connected, else "".
+        /// "↑ 1.2 kB/s · ↓ 3.4 MB/s · 12 MB" while connected and shown, else "".
         #[property(get, set)]
         pub traffic_text: RefCell<String>,
         /// `all`, `smart` or `only_listed` (mirrors RoutePreset).
@@ -233,6 +234,8 @@ mod imp {
         /// selected one is not the one in use.
         pub choosing: Cell<bool>,
         pub login: RefCell<Option<Login>>,
+        /// A window is on the screen to show the traffic.
+        pub shown: tokio::sync::watch::Sender<bool>,
         /// The running latency test.
         pub latency_test: RefCell<Option<tokio::task::AbortHandle>>,
         /// Shown once by the first window (e.g. unreadable profiles file).
@@ -270,6 +273,7 @@ mod imp {
                 session: Cell::new(0),
                 choosing: Cell::new(false),
                 login: RefCell::new(None),
+                shown: tokio::sync::watch::Sender::new(false),
                 latency_test: RefCell::new(None),
                 startup_warning: RefCell::new(None),
             }
@@ -936,6 +940,19 @@ impl ConnectionManager {
         self.imp().access.borrow_mut().clear();
     }
 
+    /// Tells whether a window is on the screen: nobody needs the traffic
+    /// otherwise.
+    pub fn set_shown(&self, shown: bool) {
+        self.imp().shown.send_if_modified(|was| {
+            let changed = *was != shown;
+            *was = shown;
+            changed
+        });
+        if !shown {
+            self.set_traffic_text(String::new());
+        }
+    }
+
     // -- connection ---------------------------------------------------------
 
     /// Restores a system proxy left behind by a previous session. Returns
@@ -1190,7 +1207,8 @@ impl ConnectionManager {
         self.imp().session.set(session);
 
         let user_agent = obscure_core::user_agent(obscure_core::APP_VERSION);
-        runtime().spawn(actor(params, user_agent, ui_tx, cmd_rx));
+        let shown = self.imp().shown.subscribe();
+        runtime().spawn(actor(params, user_agent, ui_tx, cmd_rx, shown));
 
         glib::spawn_future_local(clone!(
             #[weak(rename_to = this)]
@@ -1321,6 +1339,8 @@ impl ConnectionManager {
                     );
                 }
             }
+            // Asked for before the window went away.
+            UiEvent::Traffic(_) if !*self.imp().shown.borrow() => {}
             UiEvent::Traffic(sample) => {
                 self.set_traffic_text(format!(
                     "↑ {} · ↓ {} · {}",
@@ -1508,6 +1528,7 @@ async fn actor(
     user_agent: String,
     ui: async_channel::Sender<UiEvent>,
     mut cmds: tokio::sync::mpsc::Receiver<Cmd>,
+    mut shown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut proxy = DesktopProxy {
         settings: SysProxy::new(paths::state_file()),
@@ -1516,7 +1537,7 @@ async fn actor(
         ui: &ui,
     };
     proxy.clear_leftovers().await;
-    let outcome = run_session(&params, &user_agent, &mut proxy, &ui, &mut cmds).await;
+    let outcome = run_session(&params, &user_agent, &mut proxy, &ui, &mut cmds, &mut shown).await;
     if proxy.settings.is_dirty() {
         let _ = ui.send_blocking(UiEvent::ProxyStuck);
     }
@@ -1537,6 +1558,7 @@ async fn run_session(
     proxy: &mut DesktopProxy<'_>,
     ui: &async_channel::Sender<UiEvent>,
     cmds: &mut tokio::sync::mpsc::Receiver<Cmd>,
+    shown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> obscure_core::Result<()> {
     let send = |ev: UiEvent| {
         let _ = ui.send_blocking(ev);
@@ -1564,7 +1586,7 @@ async fn run_session(
             proxy_applied,
         });
         let connected_at = tokio::time::Instant::now();
-        let Some(mut failure) = watch_core(&mut running, cmds, ui).await else {
+        let Some(mut failure) = watch_core(&mut running, cmds, ui, shown).await else {
             break Ok(());
         };
         if connected_at.elapsed() > Duration::from_secs(60) {
@@ -1613,28 +1635,36 @@ async fn watch_core(
     running: &mut Running,
     cmds: &mut tokio::sync::mpsc::Receiver<Cmd>,
     ui: &async_channel::Sender<UiEvent>,
+    shown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<Error> {
-    let core = &mut running.core;
     let mut stats = StatsClient::new(running.api_port).ok();
     let mut meter = RateMeter::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = cmds.recv() => return None,
-            Some(CoreEvent::Log(line)) = core.events.recv() => {
-                let _ = ui.send_blocking(UiEvent::Log(line));
-            }
-            _ = tick.tick() => {
-                if let Some(status) = core.check_exit() {
-                    let output = drain_log(core, ui);
-                    return Some(Error::CoreExited { status, output });
+            event = running.core.next_event() => match event {
+                CoreEvent::Log(line) => {
+                    let _ = ui.send_blocking(UiEvent::Log(line));
                 }
+                // The log has its last words.
+                CoreEvent::Exited(status) => {
+                    return Some(Error::CoreExited { status, output: String::new() });
+                }
+            },
+            Ok(()) = shown.changed() => {
+                meter = RateMeter::default();
+                tick.reset_immediately();
+            }
+            _ = tick.tick(), if *shown.borrow() => {
                 // Bounded so a stuck stats call never delays Stop.
                 if let Some(client) = stats.as_mut()
                     && let Ok(Ok(traffic)) =
                         tokio::time::timeout(Duration::from_millis(800), client.proxy_traffic()).await
+                    && let Some(sample) = meter.update(traffic)
                 {
-                    let _ = ui.send_blocking(UiEvent::Traffic(meter.update(traffic)));
+                    let _ = ui.send_blocking(UiEvent::Traffic(sample));
                 }
             }
         }

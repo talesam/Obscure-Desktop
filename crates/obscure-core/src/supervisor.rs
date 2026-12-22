@@ -15,9 +15,10 @@ use crate::error::{Error, Result};
 /// Events emitted by a running core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
-    /// A line from stdout/stderr. Exit is detected by polling
-    /// [`RunningCore::check_exit`].
+    /// A line from stdout/stderr.
     Log(String),
+    /// The process has ended, in this way.
+    Exited(String),
 }
 
 /// How Xray ends when it cannot use a configuration.
@@ -274,8 +275,6 @@ impl Supervisor {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        // The caller owns the child, so exit is detected by polling
-        // `RunningCore::check_exit`.
         Ok(core)
     }
 }
@@ -295,6 +294,17 @@ where
 }
 
 impl RunningCore {
+    /// The next line the core writes or, after the last one, its exit.
+    pub async fn next_event(&mut self) -> CoreEvent {
+        match self.events.recv().await {
+            Some(event) => event,
+            None => CoreEvent::Exited(match self.child.wait().await {
+                Ok(status) => describe_status(status),
+                Err(e) => format!("wait error: {e}"),
+            }),
+        }
+    }
+
     /// Returns `Some(status)` if the process has exited.
     pub fn check_exit(&mut self) -> Option<String> {
         match self.child.try_wait() {
@@ -435,6 +445,10 @@ if [ "$1" = "--probe" ]; then exit 0; fi
 if [ "$2" = "-test" ]; then exit 0; fi
 exec -a "$0" python3 -c 'import socket,time,signal,sys
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+def talk(*a):
+    for i in range(1000): print("line", i)
+    sys.exit(3)
+signal.signal(signal.SIGUSR1, talk)
 port=int(open(sys.argv[1]).read())
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR,1)
 try:
@@ -456,6 +470,34 @@ while True: time.sleep(1)' "$3"
     fn alive(pid: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .is_ok_and(|s| !s.split(' ').nth(2).is_some_and(|st| st == "Z"))
+    }
+
+    #[tokio::test]
+    async fn exit_comes_after_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("xray");
+        make_script(&fake, LISTENING_CORE);
+        let port = free_port();
+        let cfg = dir.path().join("c.json");
+        std::fs::write(&cfg, port.to_string()).unwrap();
+        let s = Supervisor::new(fake, dir.path().to_path_buf());
+        let mut core = s.start(&cfg, port).await.unwrap();
+        let ended = std::process::Command::new("kill")
+            .args(["-USR1", &core.pid().unwrap().to_string()])
+            .status()
+            .unwrap();
+        assert!(ended.success());
+        let mut told = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(told.last(), Some(CoreEvent::Exited(_))) {
+                told.push(core.next_event().await);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(told.len(), 1001);
+        assert_eq!(told[999], CoreEvent::Log("line 999".into()));
+        assert_eq!(told[1000], CoreEvent::Exited("exit code 3".into()));
     }
 
     #[tokio::test]

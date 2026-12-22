@@ -133,27 +133,19 @@ pub struct RateMeter {
 }
 
 impl RateMeter {
-    pub fn update(&mut self, total: Traffic) -> TrafficSample {
+    /// `None` for the first one, which has no rate yet.
+    pub fn update(&mut self, total: Traffic) -> Option<TrafficSample> {
         self.update_at(Instant::now(), total)
     }
 
-    fn update_at(&mut self, now: Instant, total: Traffic) -> TrafficSample {
-        let (up_rate, down_rate) = match self.last {
-            Some((t0, prev)) => {
-                let secs = now.saturating_duration_since(t0).as_secs_f64().max(1e-3);
-                (
-                    total.uplink.saturating_sub(prev.uplink) as f64 / secs,
-                    total.downlink.saturating_sub(prev.downlink) as f64 / secs,
-                )
-            }
-            None => (0.0, 0.0),
-        };
-        self.last = Some((now, total));
-        TrafficSample {
+    fn update_at(&mut self, now: Instant, total: Traffic) -> Option<TrafficSample> {
+        let (t0, prev) = self.last.replace((now, total))?;
+        let secs = now.saturating_duration_since(t0).as_secs_f64().max(1e-3);
+        Some(TrafficSample {
             total,
-            up_rate,
-            down_rate,
-        }
+            up_rate: total.uplink.saturating_sub(prev.uplink) as f64 / secs,
+            down_rate: total.downlink.saturating_sub(prev.downlink) as f64 / secs,
+        })
     }
 }
 
@@ -233,15 +225,12 @@ mod tests {
 
         let mut meter = RateMeter::default();
         let t0 = Instant::now();
-        let s0 = meter.update_at(t0, t);
-        assert_eq!(s0.up_rate, 0.0);
-        let s1 = meter.update_at(
-            t0 + Duration::from_secs(2),
-            Traffic {
-                uplink: 3000,
-                downlink: 5000,
-            },
-        );
+        assert_eq!(meter.update_at(t0, t), None);
+        let later = Traffic {
+            uplink: 3000,
+            downlink: 5000,
+        };
+        let s1 = meter.update_at(t0 + Duration::from_secs(2), later).unwrap();
         assert!((s1.up_rate - 1000.0).abs() < 1e-6);
         assert_eq!(s1.down_rate, 0.0);
     }
@@ -280,15 +269,13 @@ mod tests {
         let mut meter = RateMeter::default();
         let t0 = Instant::now();
         meter.update_at(t0, t);
-        let s = meter.update_at(t0, Traffic::default());
+        let s = meter.update_at(t0, Traffic::default()).unwrap();
         assert_eq!((s.up_rate, s.down_rate), (0.0, 0.0));
-        let s = meter.update_at(
-            t0,
-            Traffic {
-                uplink: u64::MAX,
-                downlink: 0,
-            },
-        );
+        let most = Traffic {
+            uplink: u64::MAX,
+            downlink: 0,
+        };
+        let s = meter.update_at(t0, most).unwrap();
         assert!(s.up_rate.is_finite() && s.up_rate > 0.0);
     }
 

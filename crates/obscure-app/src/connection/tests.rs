@@ -34,16 +34,22 @@ def greet(conn):
         conn.sendall(b"\x15")
     else:
         conn.recv(1 << 16) and conn.recv(1)
-def serve(inbound):
+def serve(tag, port):
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", inbound["port"]))
+    s.bind(("127.0.0.1", port))
     s.listen(64)
     while True:
         conn = s.accept()[0]
-        if inbound["tag"].startswith("probe"):
+        if tag == "api":
+            conn.close()
+            with open(home + "/traffic-asked", "a") as asked:
+                asked.write("x")
+        elif tag.startswith("probe"):
             threading.Thread(target=greet, args=(conn,), daemon=True).start()
-threads = [threading.Thread(target=serve, args=(i,)) for i in config["inbounds"]]
+ports = [(i["tag"], i["port"]) for i in config["inbounds"]]
+ports.append(("api", int(config["api"]["listen"].split(":")[1])))
+threads = [threading.Thread(target=serve, args=p) for p in ports]
 [t.start() for t in threads]
 [t.join() for t in threads]
 ' "$3" "$0"
@@ -451,6 +457,26 @@ fn network_respects_disconnect() {
         pause(1000).await;
         assert!(idle(&m));
         assert_eq!(t.starts().len(), 1);
+    });
+}
+
+#[test]
+fn unseen_traffic_is_not_asked() {
+    in_own_home("unseen_traffic_is_not_asked", async |t| {
+        let m = t.manager(&[1001]);
+        let asked = || std::fs::read(t.core().join("traffic-asked")).map_or(0, |a| a.len());
+        m.connect();
+        until(10, || m.connected()).await;
+        pause(2500).await;
+        assert_eq!(asked(), 0);
+        m.set_shown(true);
+        until(5, || asked() > 1).await;
+        m.set_shown(false);
+        pause(500).await;
+        let before = asked();
+        pause(2500).await;
+        assert_eq!(asked(), before);
+        m.shutdown();
     });
 }
 

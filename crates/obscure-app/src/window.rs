@@ -429,6 +429,14 @@ impl ObscureWindow {
         let imp = self.imp();
         let m = self.manager();
 
+        let update_shown = |win: &Self| {
+            win.manager()
+                .set_shown(win.is_mapped() && !win.is_suspended());
+        };
+        self.connect_map(update_shown);
+        self.connect_unmap(update_shown);
+        self.connect_suspended_notify(update_shown);
+
         m.bind_property("selected_name", &*imp.server_label, "label")
             .sync_create()
             .build();
