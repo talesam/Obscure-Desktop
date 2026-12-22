@@ -601,7 +601,12 @@ while True: time.sleep(1)' "$3"
         let s = Supervisor::new(dir.path().join("xray"), dir.path().to_path_buf())
             .with_pid_file(pid_file.clone());
         s.stop_orphan().await;
-        assert!(alive(other.id()), "another program's pid was signaled");
+        // A signal takes a moment to end the program.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another program's pid was signaled"
+        );
         assert!(!pid_file.exists());
         other.kill().unwrap();
         other.wait().unwrap();
