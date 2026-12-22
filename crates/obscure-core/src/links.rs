@@ -1111,20 +1111,14 @@ fn parse_wireguard(link: &str) -> Result<Server> {
     let public_key = opt(&p.query, "publickey")
         .or_else(|| opt(&p.query, "pbk"))
         .ok_or_else(|| Error::MalformedLink("wireguard link without `publickey`".into()))?;
-    let list = |key: &str| -> Vec<String> {
-        opt(&p.query, key)
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let reserved: Vec<u8> = list("reserved")
+    let list = |key: &str| split_list(&opt(&p.query, key).unwrap_or_default());
+    let reserved = list("reserved")
         .iter()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+        .map(|s| s.parse())
+        .collect::<std::result::Result<Vec<u8>, _>>()
+        .ok()
+        .filter(|bytes| matches!(bytes.len(), 0 | 3))
+        .ok_or_else(|| Error::MalformedLink("wireguard `reserved` is not three bytes".into()))?;
     let name = p.name();
     Ok(Server {
         name,
@@ -1964,6 +1958,22 @@ mod tests {
             "aes-256-gcm:pw@h.example:1/?plugin=obfs-local",
         ] {
             assert!(legacy(inner).is_err(), "{inner}");
+        }
+    }
+
+    #[test]
+    fn wireguard_reserved_needs_three_bytes() {
+        let link = |reserved: &str| {
+            parse_link(&format!(
+                "wireguard://cHJpdg@wg.example:51820?publickey=cHVi&reserved={reserved}"
+            ))
+        };
+        for bad in ["1,x,3", "1,2", "1,2,3,4", "1,2,256", "1,2,3,x"] {
+            assert!(matches!(link(bad), Err(Error::MalformedLink(_))), "{bad}");
+        }
+        for (text, bytes) in [("", vec![]), ("0,%20128,255", vec![0, 128, 255])] {
+            assert!(matches!(link(text).unwrap().auth,
+                Auth::Wireguard { reserved, .. } if reserved == bytes));
         }
     }
 }
