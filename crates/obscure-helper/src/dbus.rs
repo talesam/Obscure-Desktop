@@ -27,6 +27,9 @@ impl Helper {
         #[zbus(connection)] connection: &zbus::Connection,
         path: String,
     ) -> zbus::fdo::Result<String> {
+        // First: the path is shown in the authentication dialog.
+        crate::validate::check_layout(std::path::Path::new(&path))
+            .map_err(zbus::fdo::Error::InvalidArgs)?;
         let sender = header
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?

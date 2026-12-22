@@ -21,6 +21,11 @@ pub fn open_xray_binary(path: &Path, owner: Option<u32>) -> Result<File, String>
     if canonical != path {
         return Err("path must not contain symlinks or relative components".into());
     }
+    open_canonical(path, owner)
+}
+
+/// The rest of [`open_xray_binary`], on a path that was canonical a moment ago.
+fn open_canonical(path: &Path, owner: Option<u32>) -> Result<File, String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK)
@@ -48,8 +53,12 @@ pub fn open_xray_binary(path: &Path, owner: Option<u32>) -> Result<File, String>
     Ok(file)
 }
 
-/// Lexical checks: `/…/obscure/core/xray` (or the Flatpak app-id folder).
-fn check_layout(path: &Path) -> Result<(), String> {
+/// Lexical checks: `/…/obscure/core/xray` (or the Flatpak app-id folder), and
+/// nothing that could forge the text of the authentication dialog.
+pub fn check_layout(path: &Path) -> Result<(), String> {
+    if path.to_string_lossy().chars().any(misleads) {
+        return Err("path must not contain control characters".into());
+    }
     if !path.is_absolute() {
         return Err("path must be absolute".into());
     }
@@ -71,6 +80,12 @@ fn check_layout(path: &Path) -> Result<(), String> {
         return Err("path must be <data dir>/obscure/core/xray".into());
     }
     Ok(())
+}
+
+/// Control characters, line separators and bidirectional overrides.
+fn misleads(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
 }
 
 /// The uid that asked for the grant through pkexec.
@@ -98,70 +113,78 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_the_managed_layout() {
+    fn managed_layouts_accepted() {
         let (_d, root) = tmp();
-        let core = root.join("obscure").join("core");
-        std::fs::create_dir_all(&core).unwrap();
-        let xray = core.join("xray");
-        std::fs::write(&xray, b"#!/bin/sh\n").unwrap();
-        assert!(open_xray_binary(&xray, me()).is_ok());
-
         // Flatpak: XDG_DATA_HOME is ~/.var/app/<id>/data, so the grandparent
         // is still `obscure`; the app-id folder is accepted too.
-        let flat = root.join("io.github.talesam.Obscure.Devel").join("core");
-        std::fs::create_dir_all(&flat).unwrap();
-        std::fs::write(flat.join("xray"), b"x").unwrap();
-        assert!(open_xray_binary(&flat.join("xray"), me()).is_ok());
+        for data in ["obscure", "é/obscure", "io.github.talesam.Obscure.Devel"] {
+            let core = root.join(data).join("core");
+            std::fs::create_dir_all(&core).unwrap();
+            std::fs::write(core.join("xray"), b"x").unwrap();
+            open_xray_binary(&core.join("xray"), me()).expect(data);
+        }
+    }
 
-        assert!(open_xray_binary(Path::new("relative/xray"), me()).is_err());
-        assert!(open_xray_binary(&core, me()).is_err(), "directory");
-        let other = core.join("notxray");
-        std::fs::write(&other, b"x").unwrap();
-        assert!(open_xray_binary(&other, me()).is_err());
-        let elsewhere = root.join("xray");
-        std::fs::write(&elsewhere, b"x").unwrap();
-        assert!(open_xray_binary(&elsewhere, me()).is_err(), "wrong parent");
+    /// Each refusal has a row that only it catches, told apart by its message.
+    #[test]
+    fn other_paths_refused() {
+        let (_d, root) = tmp();
+        let file = |path: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        let dir = root.join("dir/obscure/core/xray");
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = file("obscure/core/xray");
+        let linked = file("linked/obscure/core/xray");
+        std::fs::hard_link(&linked, root.join("elsewhere")).unwrap();
+        let last = root.join("last/obscure/core/xray");
+        std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&good, &last).unwrap();
+        let middle = root.join("middle/obscure");
+        std::fs::create_dir_all(&middle).unwrap();
+        std::os::unix::fs::symlink(good.parent().unwrap(), middle.join("core")).unwrap();
+        let middle = middle.join("core/xray");
+        let other = me().map(|uid| uid.wrapping_add(1));
+
+        type Open = fn(&Path, Option<u32>) -> Result<File, String>;
+        let whole: Open = open_xray_binary;
+        let rest: Open = open_canonical;
+        for (open, path, owner, message) in [
+            (whole, "obscure/core/xray".into(), me(), "absolute"),
+            (whole, file("obscure/core/notxray"), me(), "named `xray`"),
+            (whole, file("obscure/other/xray"), me(), "<data dir>"),
+            (whole, file("other/core/xray"), me(), "<data dir>"),
+            (whole, file("a\nb/obscure/core/xray"), me(), "control"),
+            (whole, file("a\u{202e}b/obscure/core/xray"), me(), "control"),
+            (
+                whole,
+                root.join("other/../obscure/core/xray"),
+                me(),
+                "symlinks",
+            ),
+            (whole, last.clone(), me(), "symlinks"),
+            (whole, middle.clone(), me(), "symlinks"),
+            // Swapped in after the canonical check.
+            (rest, last, me(), "os error 40"),
+            (rest, middle, me(), "changed while"),
+            (whole, dir, me(), "regular file"),
+            (whole, linked, me(), "hard links"),
+            (whole, good, other, "requesting user"),
+        ] {
+            let error = open(&path, owner).expect_err(message);
+            assert!(error.contains(message), "{}: {error}", path.display());
+        }
     }
 
     #[test]
-    fn rejects_symlinks_anywhere() {
+    fn queries_skip_the_owner() {
         let (_d, root) = tmp();
-        // A real "victim" binary outside the managed layout.
-        let victim_dir = root.join("usr-bin");
-        std::fs::create_dir_all(&victim_dir).unwrap();
-        std::fs::write(victim_dir.join("xray"), b"victim").unwrap();
-
-        // Last component is a symlink.
-        let core = root.join("a").join("obscure").join("core");
+        let core = root.join("obscure/core");
         std::fs::create_dir_all(&core).unwrap();
-        std::os::unix::fs::symlink(victim_dir.join("xray"), core.join("xray")).unwrap();
-        assert!(open_xray_binary(&core.join("xray"), me()).is_err());
-
-        // Intermediate directory is a symlink: …/obscure/core -> usr-bin.
-        let obscure = root.join("b").join("obscure");
-        std::fs::create_dir_all(&obscure).unwrap();
-        std::os::unix::fs::symlink(&victim_dir, obscure.join("core")).unwrap();
-        assert!(open_xray_binary(&obscure.join("core").join("xray"), me()).is_err());
-
-        // `..` games.
-        let sneaky = root.join("b/obscure/core/../core/xray");
-        assert!(open_xray_binary(&sneaky, me()).is_err());
-    }
-
-    #[test]
-    fn rejects_hard_links_and_foreign_owner() {
-        let (_d, root) = tmp();
-        let core = root.join("obscure").join("core");
-        std::fs::create_dir_all(&core).unwrap();
-        let xray = core.join("xray");
-        std::fs::write(&xray, b"x").unwrap();
-        // Wrong owner.
-        let other_uid = me().unwrap().wrapping_add(1);
-        assert!(open_xray_binary(&xray, Some(other_uid)).is_err());
-        // Read-only queries skip the owner check.
-        assert!(open_xray_binary(&xray, None).is_ok());
-        // A second hard link (e.g. to a system binary) is refused.
-        std::fs::hard_link(&xray, root.join("elsewhere")).unwrap();
-        assert!(open_xray_binary(&xray, me()).is_err());
+        std::fs::write(core.join("xray"), b"x").unwrap();
+        open_xray_binary(&core.join("xray"), None).unwrap();
     }
 }
