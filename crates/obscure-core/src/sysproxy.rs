@@ -36,6 +36,13 @@ pub struct KdeBackup {
 }
 
 impl GnomeBackup {
+    /// `true` while any of the proxies is the one `gnome_write` sets.
+    fn has_ours(&self, port: u16) -> bool {
+        [&self.http, &self.https, &self.socks]
+            .iter()
+            .any(|(host, p)| host == "127.0.0.1" && *p == i32::from(port))
+    }
+
     /// `true` if this is exactly what `gnome_write` applies for `port`.
     fn points_at(&self, port: u16) -> bool {
         self.mode == "manual"
@@ -46,23 +53,33 @@ impl GnomeBackup {
 }
 
 impl KdeBackup {
-    /// `true` if this is what `kde_write` applies for `port`; KDE's own
-    /// settings page rewrites the space before the port as a colon.
-    fn points_at(&self, port: u16) -> bool {
-        let is = |value: &Option<String>, scheme: &str| {
+    /// Which of the HTTP, HTTPS and SOCKS proxies is the one `kde_write` sets
+    /// for `port`; KDE's own settings page rewrites the space before the port
+    /// as a colon.
+    fn ours(&self, port: u16) -> [bool; 3] {
+        [
+            (&self.http_proxy, "http"),
+            (&self.https_proxy, "http"),
+            (&self.socks_proxy, "socks"),
+        ]
+        .map(|(value, scheme)| {
             value
                 .as_deref()
                 .is_some_and(|v| v.replace(' ', ":") == format!("{scheme}://127.0.0.1:{port}"))
-        };
-        self.proxy_type.as_deref() == Some("1")
-            && is(&self.http_proxy, "http")
-            && is(&self.https_proxy, "http")
-            && is(&self.socks_proxy, "socks")
+        })
+    }
+
+    /// `true` if this is what `kde_write` applies for `port`.
+    fn points_at(&self, port: u16) -> bool {
+        self.proxy_type.as_deref() == Some("1") && self.ours(port) == [true; 3]
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProxyBackup {
+    /// The port applied over these settings; absent in files of versions that
+    /// did not record it.
+    pub port: Option<u16>,
     pub gnome: Option<GnomeBackup>,
     pub kde: Option<KdeBackup>,
 }
@@ -202,6 +219,7 @@ impl SysProxy {
         if kde && backup.kde.is_none() {
             backup.kde = Some(kde_read(&self.kioslaverc));
         }
+        backup.port = Some(port);
         // Persist the backup before touching anything: if a write below
         // fails, or the app dies halfway, `restore` still has what it needs.
         state.proxy_backup = Some(backup);
@@ -229,7 +247,8 @@ impl SysProxy {
         Ok(())
     }
 
-    /// Restores whatever `apply` changed and marks the state clean.
+    /// Restores whatever `apply` changed and marks the state clean. A desktop
+    /// whose proxy is no longer ours was changed by the user and stays as it is.
     ///
     /// # Errors
     ///
@@ -239,18 +258,19 @@ impl SysProxy {
         let Some(backup) = state.proxy_backup.take() else {
             return Ok(());
         };
+        let port = backup.port;
         let gnome = match backup.gnome {
-            Some(b) => {
-                gnome_blocking(move || gnome_settings().map_or(Ok(()), |g| gnome_restore(&g, &b)))
-                    .await
-                    .flatten()
-            }
+            Some(b) => gnome_blocking(move || {
+                gnome_settings().map_or(Ok(()), |g| gnome_restore(&g, &b, port))
+            })
+            .await
+            .flatten(),
             None => Ok(()),
         };
         if let Some(b) = &backup.kde
             && kde_available()
         {
-            kde_restore(b).await?;
+            kde_restore(b, &kde_read(&self.kioslaverc), port).await?;
         }
         gnome?;
         state.save(&self.state_file)
@@ -370,10 +390,16 @@ fn gnome_set_mode(g: &GnomeSettings, mode: &str) -> Result<()> {
         .map_err(|e| Error::SysProxy(format!("gsettings: cannot set mode: {e}")))
 }
 
-fn gnome_restore(g: &GnomeSettings, b: &GnomeBackup) -> Result<()> {
+/// `port` is the one applied, `None` when it was not recorded.
+fn gnome_restore(g: &GnomeSettings, b: &GnomeBackup, port: Option<u16>) -> Result<()> {
+    let now = gnome_read(g);
+    if port.is_some_and(|p| !now.has_ours(p)) {
+        return Ok(());
+    }
     // Mode first: switching away from manual is what matters most.
-    // A locked key never changed, so there is nothing to undo.
-    if g.root.string("mode") != b.mode {
+    // A locked key never changed, so there is nothing to undo, and a mode
+    // other than manual was chosen by the user.
+    if now.mode != b.mode && (port.is_none() || now.mode == "manual") {
         gnome_set_mode(g, &b.mode)?;
     }
     let _ = g.root.set_boolean("use-same-proxy", b.use_same_proxy);
@@ -475,16 +501,24 @@ async fn kwrite(key: &str, value: Option<&str>) -> Result<()> {
 }
 
 async fn kde_write(port: u16) -> Result<()> {
-    kwrite("ProxyType", Some("1")).await?;
     kwrite("httpProxy", Some(&format!("http://127.0.0.1 {port}"))).await?;
     kwrite("httpsProxy", Some(&format!("http://127.0.0.1 {port}"))).await?;
     kwrite("socksProxy", Some(&format!("socks://127.0.0.1 {port}"))).await?;
     kwrite("NoProxyFor", Some(&IGNORE_HOSTS.join(","))).await?;
+    // Last, like the GNOME mode: a write cut short never enables half of it.
+    kwrite("ProxyType", Some("1")).await?;
     kde_notify().await
 }
 
-async fn kde_restore(b: &KdeBackup) -> Result<()> {
-    kwrite("ProxyType", Some(b.proxy_type.as_deref().unwrap_or("0"))).await?;
+/// `port` is the one applied, `None` when it was not recorded.
+async fn kde_restore(b: &KdeBackup, now: &KdeBackup, port: Option<u16>) -> Result<()> {
+    if port.is_some_and(|p| !now.ours(p).contains(&true)) {
+        return Ok(());
+    }
+    // A type other than manual was chosen by the user.
+    if port.is_none() || now.proxy_type.as_deref() == Some("1") {
+        kwrite("ProxyType", Some(b.proxy_type.as_deref().unwrap_or("0"))).await?;
+    }
     kwrite("httpProxy", b.http_proxy.as_deref()).await?;
     kwrite("httpsProxy", b.https_proxy.as_deref()).await?;
     kwrite("socksProxy", b.socks_proxy.as_deref()).await?;
@@ -542,6 +576,7 @@ mod tests {
         assert!(!sp.is_dirty());
         let st = State {
             proxy_backup: Some(ProxyBackup {
+                port: Some(2080),
                 gnome: None,
                 kde: Some(KdeBackup::default()),
             }),

@@ -21,16 +21,14 @@ fn set_gnome(port: u16) {
 
 #[tokio::test]
 async fn stray_proxy_turned_off() {
-    let Some(env) = common::FakeDesktop::new(true) else {
+    let Some(env) = common::FakeDesktop::new(true, false) else {
         eprintln!("org.gnome.system.proxy schema not installed; skipping");
         return;
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let config = env.state_file().ancestors().nth(3).unwrap().join("config");
-    std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
-        config.join("kioslaverc"),
+        env.kioslaverc(),
         format!(
             "[Proxy Settings]\nProxyType=1\nhttpProxy=http://127.0.0.1 {port}\nhttpsProxy=http://127.0.0.1:{port}\nsocksProxy=socks://127.0.0.1 {port}\n"
         ),

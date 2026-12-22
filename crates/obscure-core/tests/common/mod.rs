@@ -10,20 +10,31 @@ pub struct FakeDesktop {
 impl FakeDesktop {
     /// Sets up HOME/XDG dirs, a session bus that does not exist, an
     /// in-memory GSettings backend (or no GNOME schemas at all when `gnome`
-    /// is false) and a `kwriteconfig6` that fails for any value pointing at
-    /// 127.0.0.1. Returns `None` if `gnome` is requested but the schema is
+    /// is false) and a `kwriteconfig6` that writes `kioslaverc`, or with
+    /// `kde_fails` refuses our SOCKS proxy halfway through. Returns `None` if `gnome` is requested but the schema is
     /// missing on this machine.
-    pub fn new(gnome: bool) -> Option<Self> {
+    pub fn new(gnome: bool, kde_fails: bool) -> Option<Self> {
         let dir = tempfile::tempdir().expect("temporary directory");
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).expect("bin directory");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).expect("config directory");
         let log = dir.path().join("kwrite.log");
+        let refused = if kde_fails { "socks://127*" } else { "-" };
         let script = bin.join("kwriteconfig6");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *127.0.0.1*) exit 1;; esac\nexit 0\n",
-                log.display()
+                r#"#!/bin/sh
+# --file kioslaverc --group <group> --key <key> <value>|--delete
+echo "$*" >> '{log}'
+case "$7" in {refused}) exit 1;; esac
+rc='{rc}'
+[ -e "$rc" ] && sed -i "/^$6=/d" "$rc"
+[ "$7" = --delete ] || printf '[%s]\n%s=%s\n' "$4" "$6" "$7" >> "$rc"
+"#,
+                log = log.display(),
+                rc = config.join("kioslaverc").display()
             ),
         )
         .expect("fake kwriteconfig6");
@@ -42,7 +53,7 @@ impl FakeDesktop {
         // SAFETY: single test per binary, set before any thread reads env.
         unsafe {
             std::env::set_var("HOME", dir.path());
-            std::env::set_var("XDG_CONFIG_HOME", dir.path().join("config"));
+            std::env::set_var("XDG_CONFIG_HOME", &config);
             std::env::set_var("XDG_DATA_HOME", dir.path().join("data"));
             std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
             std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
@@ -58,6 +69,11 @@ impl FakeDesktop {
 
     pub fn state_file(&self) -> PathBuf {
         self.dir.path().join("data/obscure/state.json")
+    }
+
+    #[allow(dead_code, reason = "each test binary uses a part of it")]
+    pub fn kioslaverc(&self) -> PathBuf {
+        self.dir.path().join("config/kioslaverc")
     }
 
     #[allow(dead_code, reason = "each test binary uses a part of it")]

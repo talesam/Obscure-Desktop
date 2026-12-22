@@ -17,9 +17,10 @@ async fn apply_restore_writes_back_original_kde_values() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\" >> '{}'; done\necho >> '{}'\n",
-            log.display(),
-            log.display()
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\" >> '{log}'; done\necho >> '{log}'\n\
+             [ \"$7\" = --delete ] || printf '[%s]\\n%s=%s\\n' \"$4\" \"$6\" \"$7\" >> '{rc}'\n",
+            log = log.display(),
+            rc = dir.path().join("config/kioslaverc").display()
         ),
     )
     .unwrap();

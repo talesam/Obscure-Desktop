@@ -9,7 +9,7 @@ use obscure_core::sysproxy::SysProxy;
 
 #[tokio::test]
 async fn kde_failure_keeps_gnome_and_backup() {
-    let Some(env) = common::FakeDesktop::new(true) else {
+    let Some(env) = common::FakeDesktop::new(true, true) else {
         eprintln!("org.gnome.system.proxy schema not installed; skipping");
         return;
     };
