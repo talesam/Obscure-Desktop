@@ -20,6 +20,9 @@ pub enum CoreEvent {
     Log(String),
 }
 
+/// How Xray ends when it cannot use a configuration.
+const REJECTED_EXIT: i32 = 23;
+
 /// Handle to a running Xray process. Dropping it kills the process.
 pub struct RunningCore {
     child: Child,
@@ -158,7 +161,7 @@ impl Supervisor {
     /// # Errors
     ///
     /// [`Error::CoreNotInstalled`], [`Error::ConfigRejected`] with the output, or
-    /// [`Error::CoreExited`] when a signal ended the test.
+    /// [`Error::CoreExited`] when the test ended in any other way.
     pub async fn test_config(&self, config: &Path) -> Result<()> {
         if !self.xray.is_file() {
             return Err(Error::CoreNotInstalled);
@@ -176,14 +179,14 @@ impl Supervisor {
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
         let output = text.trim().to_owned();
-        // Killed (out of memory, a crash): no verdict on the configuration.
-        if out.status.code().is_none() {
-            return Err(Error::CoreExited {
-                status: describe_status(out.status),
-                output,
-            });
+        // A crash or a lack of memory is no verdict on the configuration.
+        if out.status.code() == Some(REJECTED_EXIT) {
+            return Err(Error::ConfigRejected(output));
         }
-        Err(Error::ConfigRejected(output))
+        Err(Error::CoreExited {
+            status: describe_status(out.status),
+            output,
+        })
     }
 
     /// Validates, spawns and waits until the local port accepts connections.
