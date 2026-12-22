@@ -16,13 +16,14 @@ mod caps;
 mod dbus;
 mod validate;
 
+use std::ffi::OsString;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [cmd, path] if cmd == "grant-tun" => {
             run(validate::pkexec_uid().and_then(|uid| grant_tun(Path::new(path), uid)))
