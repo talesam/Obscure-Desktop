@@ -157,12 +157,13 @@ pub fn looks_like_subscription_url(text: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profiles {
+    #[serde(default)]
     pub version: u32,
     /// Entries that cannot be used (unreadable, or a protocol with another
     /// protocol's credentials after a hand edit) are dropped on load.
-    #[serde(default, deserialize_with = "lenient_servers")]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub servers: Vec<ServerEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub selected: Option<String>,
@@ -176,7 +177,7 @@ pub struct Profiles {
     #[serde(default = "default_local_port")]
     pub local_port: u16,
     /// Domains routed through the proxy in `OnlyListed` mode.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub listed_domains: Vec<String>,
     /// DNS-over-HTTPS server used for remote resolution.
     #[serde(default = "default_dns")]
@@ -185,7 +186,7 @@ pub struct Profiles {
     #[serde(default)]
     pub prerelease: bool,
     /// User rules evaluated before the preset.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub custom_rules: Vec<RouteRule>,
     /// Raw Xray JSON that replaces the generated configuration when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,41 +197,39 @@ pub struct Profiles {
 }
 
 /// What [`Profiles::load_or_recover`] could not read, for the user to know.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadProblem {
-    /// The whole file: it was moved to this path and the profile is empty.
-    MovedAside(PathBuf),
-    /// Some server entries: the file was copied to this path first.
-    EntriesDropped(PathBuf),
+    /// The whole file: it was moved aside and the profile is empty.
+    MovedAside,
+    /// Some entries or settings: the file was copied first.
+    PartlyRead,
     /// Neither a move nor a copy worked: [`Profiles::save`] refuses to
     /// replace the file.
     NotSaving,
 }
 
-/// Reads the server list entry by entry, so one bad entry (hand-edited, or
-/// written by a newer version) costs only itself instead of the whole file.
-fn lenient_servers<'de, D>(d: D) -> std::result::Result<Vec<ServerEntry>, D::Error>
+/// The settings read by [`lenient_list`].
+const LISTS: [&str; 4] = ["servers", "subscriptions", "listed_domains", "custom_rules"];
+
+/// Reads a list entry by entry, so one bad entry (hand-edited, or written by
+/// a newer version) costs only itself.
+fn lenient_list<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
 {
     let raw = Vec::<serde_json::Value>::deserialize(d)?;
     Ok(raw
         .into_iter()
         .enumerate()
         .filter_map(|(i, value)| {
-            // The serde message may quote field values (credentials), so
-            // only the position is logged.
-            let Ok(entry) = serde_json::from_value::<ServerEntry>(value) else {
-                tracing::warn!("profiles: dropping unreadable server entry #{i}");
-                return None;
-            };
-            match entry.server.validate() {
-                Ok(()) => Some(entry),
-                Err(e) => {
-                    tracing::warn!("profiles: dropping server entry #{i} ({}): {e}", entry.id);
-                    None
-                }
+            let entry = serde_json::from_value(value).ok();
+            if entry.is_none() {
+                // The serde message may quote field values (credentials).
+                let kind = std::any::type_name::<T>();
+                tracing::warn!("profiles: leaving out unreadable {kind} #{i}");
             }
+            entry
         })
         .collect())
 }
@@ -267,38 +266,59 @@ impl Default for Profiles {
 }
 
 impl Profiles {
-    /// Loads from `path`; a missing file yields the default (empty) profile.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Io`] when the file cannot be read, [`Error::Json`] when it is not a
-    /// profiles file.
-    pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Self::parse(&bytes)?.0),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(Error::io(path, e)),
-        }
-    }
-
-    /// The profile, and whether some server entries were dropped as unusable.
+    /// The profile, and whether something in it could not be used.
     fn parse(bytes: &[u8]) -> Result<(Self, bool)> {
-        let json: serde_json::Value = serde_json::from_slice(bytes)?;
-        let listed = json["servers"].as_array().map_or(0, Vec::len);
-        let mut profiles: Self = serde_json::from_value(json)?;
-        let dropped = profiles.servers.len() < listed;
+        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
+        let listed: usize = LISTS
+            .iter()
+            .filter_map(|key| fields.get(*key)?.as_array())
+            .map(Vec::len)
+            .sum();
+        let json = serde_json::Value::Object(fields);
+        let whole = Self::deserialize(&json);
+        let mut partly_read = whole.is_err();
+        let mut profiles = whole.or_else(|_| Self::from_readable_fields(json))?;
+        profiles.servers.retain(|entry| {
+            entry
+                .server
+                .validate()
+                .inspect_err(|e| tracing::warn!("profiles: leaving out server {}: {e}", entry.id))
+                .is_ok()
+        });
+        let kept = profiles.servers.len()
+            + profiles.subscriptions.len()
+            + profiles.listed_domains.len()
+            + profiles.custom_rules.len();
+        partly_read |= kept < listed;
         profiles.migrate();
-        Ok((profiles, dropped))
+        Ok((profiles, partly_read))
     }
 
-    /// Like [`Profiles::load`], but never loses the user's data: what cannot
-    /// be read is first kept in `<name>.corrupt-<unix time>`, and when that
+    /// Reads each setting on its own; one that cannot be read keeps its
+    /// default.
+    fn from_readable_fields(json: serde_json::Value) -> serde_json::Result<Self> {
+        let mut readable = json;
+        if let Some(fields) = readable.as_object_mut() {
+            fields.retain(|key, value| {
+                let alone = Self::deserialize(&serde_json::json!({ key: value }));
+                if alone.is_err() {
+                    tracing::warn!("profiles: cannot read `{key}`, using its default");
+                }
+                alone.is_ok()
+            });
+        }
+        serde_json::from_value(readable)
+    }
+
+    /// Loads from `path`; a missing file yields the default (empty) profile.
+    /// Never loses the user's data: a file that cannot be read in full is
+    /// first kept as `<name>.corrupt-<unix time>`, and when that
     /// fails too the profile refuses to be saved.
     pub fn load_or_recover(path: &Path) -> (Self, Option<LoadProblem>) {
         let failure = match std::fs::read(path) {
             Ok(bytes) => match Self::parse(&bytes) {
                 Ok((profiles, false)) => return (profiles, None),
-                Ok((profiles, true)) => return profiles.keep_dropped(path, &bytes),
+                Ok((profiles, true)) => return profiles.keep_original(path, &bytes),
                 Err(e) => e,
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
@@ -307,7 +327,7 @@ impl Profiles {
         tracing::error!("cannot load {}: {failure}", path.display());
         let backup = backup_path(path);
         match std::fs::rename(path, &backup) {
-            Ok(()) => (Self::default(), Some(LoadProblem::MovedAside(backup))),
+            Ok(()) => (Self::default(), Some(LoadProblem::MovedAside)),
             Err(e) => {
                 tracing::error!("cannot move {} aside: {e}", path.display());
                 Self::default().refusing_saves()
@@ -315,9 +335,9 @@ impl Profiles {
         }
     }
 
-    /// Copies the file aside, then rewrites it without the entries that were
-    /// dropped, so the next start does not copy it again.
-    fn keep_dropped(self, path: &Path, original: &[u8]) -> (Self, Option<LoadProblem>) {
+    /// Copies the file aside, then rewrites it without what could not be
+    /// read, so the next start does not copy it again.
+    fn keep_original(self, path: &Path, original: &[u8]) -> (Self, Option<LoadProblem>) {
         let backup = backup_path(path);
         if let Err(e) = crate::paths::write_private(&backup, original) {
             tracing::error!("cannot copy {} aside: {e}", path.display());
@@ -326,7 +346,7 @@ impl Profiles {
         if let Err(e) = self.save(path) {
             tracing::warn!("cannot rewrite the profiles: {e}");
         }
-        (self, Some(LoadProblem::EntriesDropped(backup)))
+        (self, Some(LoadProblem::PartlyRead))
     }
 
     fn refusing_saves(mut self) -> (Self, Option<LoadProblem>) {
@@ -649,28 +669,37 @@ mod tests {
     use super::*;
     use crate::links::{MAX_NAME_CHARS, parse_link};
 
+    fn load(path: &Path) -> Profiles {
+        Profiles::load_or_recover(path).0
+    }
+
+    fn files_in(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    }
+
+    fn backup_in(dir: &Path) -> PathBuf {
+        let is_backup = |f: &PathBuf| {
+            let name = f.file_name().unwrap().to_str().unwrap();
+            name.starts_with("profiles.json.corrupt-")
+        };
+        files_in(dir).into_iter().find(is_backup).expect("a backup")
+    }
+
     #[test]
     fn corrupt_file_is_moved_aside_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profiles.json");
         std::fs::write(&path, b"{\"servers\": [{\"kind\": \"from-the-future\"").unwrap();
-        let (p, backup) = Profiles::load_or_recover(&path);
+        let (p, problem) = Profiles::load_or_recover(&path);
         assert!(p.servers.is_empty());
-        let Some(LoadProblem::MovedAside(backup)) = backup else {
-            panic!("{backup:?}");
-        };
+        assert_eq!(problem, Some(LoadProblem::MovedAside));
         assert!(!path.exists());
         assert_eq!(
-            std::fs::read(&backup).unwrap(),
+            std::fs::read(backup_in(dir.path())).unwrap(),
             b"{\"servers\": [{\"kind\": \"from-the-future\""
-        );
-        assert!(
-            backup
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("profiles.json.corrupt-")
         );
         // Missing file: plain default, nothing to report.
         let (_, none) = Profiles::load_or_recover(&path);
@@ -755,7 +784,7 @@ mod tests {
         assert!(p.rename(&p.servers[1].id.clone(), "Mine"));
         p.subscriptions.clear();
         p.save(&path).unwrap();
-        let loaded = Profiles::load(&path).unwrap();
+        let loaded = load(&path);
         assert_eq!(ids(&loaded), ids(&p));
         assert_eq!(loaded.selected, p.selected);
         assert_eq!(loaded.servers[1].server.name, "Mine");
@@ -773,7 +802,7 @@ mod tests {
     fn roundtrip_and_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub/profiles.json");
-        let loaded = Profiles::load(&path).unwrap();
+        let loaded = load(&path);
         assert_eq!(loaded, Profiles::default());
         assert_eq!(loaded.apply_mode, ApplyMode::SystemProxy);
 
@@ -783,7 +812,7 @@ mod tests {
         assert_eq!(p.selected, Some(p.servers[0].id.clone()));
         p.save(&path).unwrap();
 
-        let again = Profiles::load(&path).unwrap();
+        let again = load(&path);
         assert_eq!(again, p);
         assert!(!path.with_extension("tmp").exists());
         use std::os::unix::fs::PermissionsExt;
@@ -809,7 +838,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profiles.json");
         std::fs::write(&path, r#"{"version":1,"servers":[],"selected":"nope"}"#).unwrap();
-        let p = Profiles::load(&path).unwrap();
+        let p = load(&path);
         assert_eq!(p.selected, None);
         assert_eq!(p.local_port, 2080);
         assert_eq!(p.dns, DEFAULT_DNS);
@@ -837,13 +866,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profiles.json");
         std::fs::write(&path, r#"{"version":7,"servers":[],"future_field":1}"#).unwrap();
-        let p = Profiles::load(&path).unwrap();
+        let p = load(&path);
         assert_eq!(p.version, 7);
         p.save(&path).unwrap();
-        assert_eq!(Profiles::load(&path).unwrap().version, 7);
+        assert_eq!(load(&path).version, 7);
         // Older files are brought up to date.
         std::fs::write(&path, r#"{"version":0}"#).unwrap();
-        assert_eq!(Profiles::load(&path).unwrap().version, CURRENT_VERSION);
+        assert_eq!(load(&path).version, CURRENT_VERSION);
     }
 
     #[test]
@@ -882,7 +911,7 @@ mod tests {
             .push(serde_json::json!(42));
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
 
-        let loaded = Profiles::load(&path).unwrap();
+        let loaded = load(&path);
         assert_eq!(loaded.servers.len(), 1);
         assert_eq!(loaded.servers[0].id, good);
         assert_eq!(
@@ -894,9 +923,6 @@ mod tests {
             &loaded.servers[0].server,
         ));
         assert_eq!(cfg["outbounds"][0]["protocol"], "vless");
-        // A non-array `servers` is still a corrupt file.
-        std::fs::write(&path, r#"{"version":1,"servers":{}}"#).unwrap();
-        assert!(matches!(Profiles::load(&path), Err(Error::Json(_))));
     }
 
     #[test]
@@ -920,7 +946,7 @@ mod tests {
         p.servers[1].server.name = "\n".into();
         p.subscriptions[0].name = format!("\u{7}{}", "y".repeat(2500));
         p.save(&path).unwrap();
-        let p = Profiles::load(&path).unwrap();
+        let p = load(&path);
         assert_eq!(p.servers[0].server.name, "x".repeat(MAX_NAME_CHARS));
         assert_eq!(p.servers[1].server.name, "h2.example:2");
         assert_eq!(p.subscriptions[0].name, "y".repeat(MAX_NAME_CHARS));
@@ -984,7 +1010,7 @@ mod tests {
         assert!(p.rename(&before[1], "Mine"));
         assert!(p.rename(&before[2], "Other"));
         p.save(&path).unwrap();
-        let mut p = Profiles::load(&path).unwrap();
+        let mut p = load(&path);
         // Reordered, then renamed by the panel as well.
         p.update_subscription(&sub, &panel(&[("B", 7), ("A", 7), ("C 9 GB", 8)]));
         let names = |p: &Profiles| -> Vec<(String, String)> {
@@ -1024,13 +1050,6 @@ mod tests {
         assert_eq!(p.selected_entry().unwrap().server.name, "A");
     }
 
-    fn files_in(dir: &Path) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect()
-    }
-
     #[test]
     fn unreadable_file_is_moved_aside() {
         let dir = tempfile::tempdir().unwrap();
@@ -1039,10 +1058,8 @@ mod tests {
         // for root as well.
         std::fs::create_dir(&path).unwrap();
         let (p, problem) = Profiles::load_or_recover(&path);
-        let Some(LoadProblem::MovedAside(backup)) = problem else {
-            panic!("{problem:?}");
-        };
-        assert!(backup.is_dir());
+        assert_eq!(problem, Some(LoadProblem::MovedAside));
+        assert!(backup_in(dir.path()).is_dir());
         p.save(&path).unwrap();
     }
 
@@ -1083,9 +1100,8 @@ mod tests {
 
         let (loaded, problem) = Profiles::load_or_recover(&path);
         assert_eq!(loaded.servers, p.servers);
-        let Some(LoadProblem::EntriesDropped(copy)) = problem else {
-            panic!("{problem:?}");
-        };
+        assert_eq!(problem, Some(LoadProblem::PartlyRead));
+        let copy = backup_in(dir.path());
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
         let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -1188,5 +1204,80 @@ mod tests {
         p.servers[0].server.address = "fe80::1%25eth0".into();
         p.save(&path).unwrap();
         assert_eq!(Profiles::load_or_recover(&path), (p, None));
+    }
+
+    #[test]
+    fn unreadable_settings_take_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut p = Profiles::default();
+        p.add_servers([sample(1)]);
+        let sub = p.add_subscription("https://x.example/sub", &fetched(&[2]));
+        p.dns = "https://dns.example/dns-query".into();
+        p.auto_select = true;
+        p.local_port = 3000;
+        let block = RouteRule {
+            pattern: "ads.example".into(),
+            target: RuleTarget::Block,
+        };
+        p.custom_rules = vec![block.clone()];
+        let good = serde_json::to_value(&p).unwrap();
+
+        let mut mode = good.clone();
+        mode["apply_mode"] = "teleport".into();
+        let mut port = good.clone();
+        port["local_port"] = 70000.into();
+        let mut rule = good.clone();
+        let odd = serde_json::json!({ "pattern": "x.example", "target": "mirror" });
+        rule["custom_rules"].as_array_mut().unwrap().push(odd);
+        let mut subscription = good.clone();
+        subscription["subscriptions"][0]["url"] = 7.into();
+        let mut servers = good;
+        servers["servers"] = serde_json::json!({});
+
+        let with_port = |local_port| Profiles {
+            local_port,
+            ..p.clone()
+        };
+        let mut ungrouped = with_port(3000);
+        ungrouped.subscriptions.clear();
+        ungrouped.servers[1].group = None;
+        let mut empty = with_port(3000);
+        empty.servers.clear();
+        empty.selected = None;
+        for (json, expected) in [
+            (mode, with_port(3000)),
+            (port, with_port(crate::DEFAULT_LOCAL_PORT)),
+            (rule, with_port(3000)),
+            (subscription, ungrouped),
+            (servers, empty),
+        ] {
+            let original = json.to_string();
+            std::fs::write(&path, &original).unwrap();
+            let (loaded, problem) = Profiles::load_or_recover(&path);
+            assert_eq!(loaded, expected, "{original}");
+            assert_eq!(problem, Some(LoadProblem::PartlyRead), "{original}");
+            assert!(
+                files_in(dir.path())
+                    .iter()
+                    .any(|f| std::fs::read_to_string(f).unwrap() == original)
+            );
+            assert_eq!(Profiles::load_or_recover(&path), (loaded, None));
+        }
+        assert_eq!(p.servers_in_group(&sub), 1);
+        assert_eq!(p.custom_rules, [block]);
+    }
+
+    #[test]
+    fn json_without_object_is_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        for contents in ["[]", "7", "null", "\"x\""] {
+            std::fs::write(&path, contents).unwrap();
+            let (p, problem) = Profiles::load_or_recover(&path);
+            assert_eq!(p, Profiles::default());
+            assert_eq!(problem, Some(LoadProblem::MovedAside), "{contents}");
+            assert!(!path.exists());
+        }
     }
 }

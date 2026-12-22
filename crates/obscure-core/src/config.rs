@@ -299,7 +299,7 @@ pub fn outbound(server: &Server) -> Value {
             out["settings"] = settings;
         }
         _ => {
-            // Only reachable through a hand-edited profile (`Profiles::load`
+            // Only reachable through a hand-edited profile (`Profiles::load_or_recover`
             // drops such entries). A blackhole keeps Xray from leaking the
             // traffic directly instead of panicking.
             tracing::error!(

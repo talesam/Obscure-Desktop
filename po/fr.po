@@ -521,11 +521,15 @@ msgid "Your saved servers could not be read. A copy was kept next to the setting
 msgstr "Impossible de lire vos serveurs enregistrés. Une copie a été conservée à côté du fichier de paramètres et la liste repart vide."
 
 #: crates/obscure-app/src/connection.rs:1472
-msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+#, fuzzy
+#| msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgid "Some saved servers or settings could not be read and were left out. A copy of the original was kept next to the settings file."
 msgstr "Certains serveurs enregistrés n'ont pas pu être lus et ont été ignorés. Une copie de la liste complète a été conservée à côté du fichier de paramètres."
 
 #: crates/obscure-app/src/connection.rs:1472
-msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+#, fuzzy
+#| msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgid "Not all saved servers and settings could be read and no copy could be made. Changes made now will not be saved."
 msgstr "Certains serveurs enregistrés n'ont pas pu être lus et aucune copie n'a pu être faite. Les modifications effectuées maintenant ne seront pas enregistrées."
 
 #: crates/obscure-app/src/humanize.rs:9

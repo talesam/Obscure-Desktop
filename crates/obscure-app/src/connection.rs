@@ -237,7 +237,7 @@ impl ConnectionManager {
         let (profiles, problem) = Profiles::load_or_recover(&paths::profiles_file());
         self.imp()
             .startup_warning
-            .replace(problem.as_ref().map(load_problem_message));
+            .replace(problem.map(load_problem_message));
         *self.imp().profiles.borrow_mut() = profiles;
         self.sync_from_profiles();
         self.resolve_countries();
@@ -1511,16 +1511,16 @@ fn helper_path() -> std::path::PathBuf {
     installed
 }
 
-fn load_problem_message(problem: &LoadProblem) -> String {
+fn load_problem_message(problem: LoadProblem) -> String {
     match problem {
-        LoadProblem::MovedAside(_) => gettext(
+        LoadProblem::MovedAside => gettext(
             "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty.",
         ),
-        LoadProblem::EntriesDropped(_) => gettext(
-            "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file.",
+        LoadProblem::PartlyRead => gettext(
+            "Some saved servers or settings could not be read and were left out. A copy of the original was kept next to the settings file.",
         ),
         LoadProblem::NotSaving => gettext(
-            "Not all saved servers could be read and no copy could be made. Changes made now will not be saved.",
+            "Not all saved servers and settings could be read and no copy could be made. Changes made now will not be saved.",
         ),
     }
 }
