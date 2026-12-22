@@ -1493,7 +1493,6 @@ dependencies = [
  "ksni",
  "libadwaita",
  "obscure-core",
- "percent-encoding",
  "qrcode",
  "rqrr",
  "serde_json",

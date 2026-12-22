@@ -1,7 +1,7 @@
 //! QR code reading: from an image file and from a screenshot taken through
 //! the Screenshot portal.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Decodes every QR code in the image and returns their text, joined by
 /// newlines (one link per line is what the import dialog expects).
@@ -47,17 +47,18 @@ pub async fn decode_from_screen() -> Result<String, String> {
         .response()
         .map_err(|e| e.to_string())?;
     let uri = response.uri().to_string();
-    let path = uri
-        .strip_prefix("file://")
-        .map(|p| {
-            percent_encoding::percent_decode_str(p)
-                .decode_utf8_lossy()
-                .into_owned()
-        })
-        .ok_or_else(|| format!("unexpected screenshot uri {uri}"))?;
-    let result = decode_image_file(Path::new(&path));
+    let path = local_path(&uri).ok_or_else(|| format!("unexpected screenshot uri {uri}"))?;
+    let result = decode_image_file(&path);
     let _ = std::fs::remove_file(&path);
     result
+}
+
+/// The file a `file:` URI of this machine names.
+fn local_path(uri: &str) -> Option<PathBuf> {
+    match gtk::glib::filename_from_uri(uri) {
+        Ok((path, host)) if host.as_deref().is_none_or(|h| h == "localhost") => Some(path),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -77,5 +78,17 @@ mod tests {
             .unwrap();
         assert_eq!(decode_image_bytes(&png).unwrap(), text);
         assert!(decode_image_bytes(b"not an image").is_err());
+    }
+
+    #[test]
+    fn screenshot_uris() {
+        for (uri, path) in [
+            ("file:///tmp/a%20b.png", Some("/tmp/a b.png")),
+            ("file://localhost/tmp/a.png", Some("/tmp/a.png")),
+            ("file://host/tmp/a.png", None),
+            ("https://host/a.png", None),
+        ] {
+            assert_eq!(local_path(uri).as_deref(), path.map(Path::new), "{uri}");
+        }
     }
 }
