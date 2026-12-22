@@ -1286,7 +1286,7 @@ async fn actor(
     // After the setup: in tunnel mode a download already running would lose its
     // connection to the route change. A failed setup needs the updates more.
     tokio::spawn(refresh_engine(manager, ui.downgrade()));
-    let Ready { mut core, setup } = match ready {
+    let Running { mut core, api_port } = match ready {
         Ok(r) => r,
         Err(e) => {
             send(UiEvent::Failed(e));
@@ -1307,7 +1307,7 @@ async fn actor(
         proxy_applied,
     });
 
-    let mut stats = StatsClient::new(setup.api_port).ok();
+    let mut stats = StatsClient::new(api_port).ok();
     let mut meter = RateMeter::default();
     let mut policy = RestartPolicy::default();
     let mut started_at = tokio::time::Instant::now();
@@ -1327,11 +1327,14 @@ async fn actor(
                     let output = drain_log(&mut core, &ui);
                     let crash = Error::CoreExited { status, output };
                     let restarted = tokio::select! {
-                        r = restart_core(&supervisor, &setup, &params, &mut policy, crash, &ui) => r,
+                        r = restart_core(&supervisor, &params, &mut policy, crash, &ui) => r,
                         _ = cmds.recv() => break Ok(()),
                     };
                     match restarted {
-                        Ok(c) => core = c,
+                        Ok(running) => {
+                            core = running.core;
+                            stats = StatsClient::new(running.api_port).ok();
+                        }
                         Err(e) => break Err(e),
                     }
                     started_at = tokio::time::Instant::now();
@@ -1385,17 +1388,18 @@ async fn refresh_engine(manager: CoreManager, ui: async_channel::WeakSender<UiEv
     }
 }
 
-/// What every start of the core in a session shares.
-struct Setup {
+/// A core whose server answers.
+struct Running {
+    core: RunningCore,
+    /// Where it tells the traffic.
     api_port: u16,
-    /// `None` with the user's own configuration, which has no such inbounds.
-    probe_ports: Option<[u16; TARGETS.len()]>,
-    cfg_path: std::path::PathBuf,
 }
 
-struct Ready {
-    core: RunningCore,
-    setup: Setup,
+/// The ports only the app and the core know.
+struct InternalPorts {
+    api: u16,
+    /// `None` with the user's own configuration, which has no such inbounds.
+    probe: Option<[u16; TARGETS.len()]>,
 }
 
 /// At login the network may still be missing: the restart policy says how
@@ -1405,7 +1409,7 @@ async fn setup_with_patience(
     manager: &CoreManager,
     supervisor: &Supervisor,
     ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<Ready> {
+) -> obscure_core::Result<Running> {
     let mut policy = RestartPolicy::default();
     loop {
         let result = setup_session(params, manager, supervisor, ui).await;
@@ -1423,14 +1427,37 @@ async fn setup_with_patience(
     }
 }
 
-/// Installs or upgrades the core, writes the config, gets tunnel permission
-/// and starts Xray.
+/// Writes the configuration of the session, with ports that are free now.
+fn write_session_config(params: &SessionParams) -> obscure_core::Result<InternalPorts> {
+    let [api, first, second] = free_ports()?;
+    let mut probe = None;
+    let config = match &params.config_override {
+        Some(raw) => with_api(raw, api)?,
+        None => {
+            probe = Some([first, second]);
+            let mut opts = ConfigOptions::new(&params.server);
+            opts.local_port = params.local_port;
+            opts.route_preset = params.route_preset;
+            opts.listed_domains = &params.listed_domains;
+            opts.dns = &params.dns;
+            opts.api_port = Some(api);
+            opts.probe_ports = probe;
+            opts.tunnel = params.apply_mode == ApplyMode::Tunnel;
+            opts.custom_rules = &params.custom_rules;
+            build(&opts)
+        }
+    };
+    write_config(&paths::runtime_config_file(), &config)?;
+    Ok(InternalPorts { api, probe })
+}
+
+/// Installs or upgrades the core, gets tunnel permission and starts Xray.
 async fn setup_session(
     params: &SessionParams,
     manager: &CoreManager,
     supervisor: &Supervisor,
     ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<Ready> {
+) -> obscure_core::Result<Running> {
     let send = |ev: UiEvent| {
         let _ = ui.send_blocking(ev);
     };
@@ -1441,28 +1468,9 @@ async fn setup_session(
         })
         .await?;
 
-    let [api_port, first, second] = free_ports()?;
-    let tunnel = params.apply_mode == ApplyMode::Tunnel;
-    let mut probe_ports = None;
-    let cfg = match &params.config_override {
-        Some(raw) => with_api(raw, api_port)?,
-        None => {
-            probe_ports = Some([first, second]);
-            let mut opts = ConfigOptions::new(&params.server);
-            opts.local_port = params.local_port;
-            opts.route_preset = params.route_preset;
-            opts.listed_domains = &params.listed_domains;
-            opts.dns = &params.dns;
-            opts.api_port = Some(api_port);
-            opts.probe_ports = probe_ports;
-            opts.tunnel = tunnel;
-            opts.custom_rules = &params.custom_rules;
-            build(&opts)
-        }
-    };
+    // An upgrade is judged by this configuration; the core gets its own.
+    write_session_config(params)?;
     let cfg_path = paths::runtime_config_file();
-    write_config(&cfg_path, &cfg)?;
-
     match manager.adopt_upgrade(&cfg_path).await {
         Ok(Some(Adoption::Adopted(version))) => {
             send(UiEvent::Log(format!("Xray {version} installed")));
@@ -1477,7 +1485,7 @@ async fn setup_session(
     // Tunnel mode: the binary needs file capabilities. Ask once through
     // polkit; a core update replaces the binary, so this is re-checked on
     // every connection.
-    if tunnel {
+    if params.apply_mode == ApplyMode::Tunnel {
         // Stable cores older than 26.7.11 create the interface but never set
         // routes: the tunnel would "connect" and carry nothing. Upgrade first.
         let ui_progress = ui.clone();
@@ -1509,26 +1517,25 @@ async fn setup_session(
         }
     }
 
-    let setup = Setup {
-        api_port,
-        probe_ports,
-        cfg_path,
-    };
     send(UiEvent::Starting);
-    let core = start_core(supervisor, &setup, params, ui).await?;
-    Ok(Ready { core, setup })
+    start_core(supervisor, params, ui).await
 }
 
 /// Starts the core and makes sure the server answers through it.
 async fn start_core(
     supervisor: &Supervisor,
-    setup: &Setup,
     params: &SessionParams,
     ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<RunningCore> {
-    let mut core = supervisor.start(&setup.cfg_path, params.local_port).await?;
-    let Err(e) = wait_until_usable(setup, params).await else {
-        return Ok(core);
+) -> obscure_core::Result<Running> {
+    let ports = write_session_config(params)?;
+    let mut core = supervisor
+        .start(&paths::runtime_config_file(), params.local_port)
+        .await?;
+    let Err(e) = wait_until_usable(params, ports.probe).await else {
+        return Ok(Running {
+            core,
+            api_port: ports.api,
+        });
     };
     let exited = core.check_exit();
     let output = drain_log(&mut core, ui);
@@ -1539,12 +1546,15 @@ async fn start_core(
     })
 }
 
-async fn wait_until_usable(setup: &Setup, params: &SessionParams) -> obscure_core::Result<()> {
+async fn wait_until_usable(
+    params: &SessionParams,
+    probe_ports: Option<[u16; TARGETS.len()]>,
+) -> obscure_core::Result<()> {
     let tunnel = params.apply_mode == ApplyMode::Tunnel;
     if tunnel {
         wait_until_routed(TUN_NAME, ROUTE_TIMEOUT).await?;
     }
-    match setup.probe_ports {
+    match probe_ports {
         Some(ports) => wait_for_answer(&local_addresses(ports), ANSWER_TIMEOUT).await,
         // With the tunnel up, any connection goes through it.
         None if tunnel => wait_for_answer(&TUNNEL_TARGETS, ANSWER_TIMEOUT)
@@ -1557,20 +1567,19 @@ async fn wait_until_usable(setup: &Setup, params: &SessionParams) -> obscure_cor
 /// Starts the core again after `failure`, until it works or `policy` gives up.
 async fn restart_core(
     supervisor: &Supervisor,
-    setup: &Setup,
     params: &SessionParams,
     policy: &mut RestartPolicy,
     mut failure: Error,
     ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<RunningCore> {
+) -> obscure_core::Result<Running> {
     while let Some(delay) = policy.next_delay() {
         let reason = failure.to_string();
         let reason = reason.lines().next().unwrap_or_default();
         let _ = ui.send_blocking(UiEvent::Log(format!("{reason} restarting in {delay:?}")));
         let _ = ui.send_blocking(UiEvent::Restarting(policy.attempts()));
         tokio::time::sleep(delay).await;
-        match start_core(supervisor, setup, params, ui).await {
-            Ok(core) => return Ok(core),
+        match start_core(supervisor, params, ui).await {
+            Ok(running) => return Ok(running),
             Err(e) => failure = e,
         }
     }

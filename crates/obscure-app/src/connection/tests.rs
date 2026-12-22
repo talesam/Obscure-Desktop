@@ -340,6 +340,30 @@ fn disconnect_during_core_restart() {
 }
 
 #[test]
+fn restart_leaves_taken_ports() {
+    in_own_home("restart_leaves_taken_ports", async |t| {
+        let m = t.manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        let config = std::fs::read(paths::runtime_config_file()).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        t.kill_core();
+        pause(300).await;
+        // Another program takes the ports of the probe meanwhile.
+        let taken: Vec<TcpListener> = config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["tag"].as_str().unwrap().starts_with("probe"))
+            .map(|i| TcpListener::bind(("127.0.0.1", i["port"].as_u64().unwrap() as u16)).unwrap())
+            .collect();
+        assert_eq!(taken.len(), TARGETS.len());
+        until(10, || t.starts().len() == 2 && m.connected()).await;
+        m.shutdown();
+    });
+}
+
+#[test]
 fn failed_restart_is_one_attempt() {
     in_own_home("failed_restart_is_one_attempt", async |t| {
         let m = t.manager(&[1001]);
