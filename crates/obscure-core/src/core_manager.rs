@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
+use crate::supervisor::{Supervisor, write_config};
 
 const RELEASES_API: &str = "https://api.github.com/repos/XTLS/Xray-core/releases";
 const GEO_BASE: &str = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download";
@@ -31,6 +32,16 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Temporary files older than this are leftovers of a crashed install.
 const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
 const CORE_STAMP: &str = "core-checked";
+/// Touched when the check or download of a core fails.
+const CORE_RETRY_STAMP: &str = "core-retry";
+/// After a failed core check or download, wait this long before trying again.
+pub const CORE_RETRY_INTERVAL: Duration = Duration::from_secs(3600);
+/// Subdirectory where a new core waits, as `xray` and `VERSION`, until a
+/// connection adopts it.
+const NEXT_DIR: &str = "next";
+/// Version of the last core that refused a configuration the installed one
+/// accepts.
+const REFUSED_FILE: &str = "refused";
 /// The core release list is consulted at most once per this interval.
 pub const CORE_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// Connection setup limit for every request: networks that silently drop
@@ -194,6 +205,15 @@ pub fn asset_name() -> Result<&'static str> {
     }
 }
 
+/// What became of a core waiting in the staging directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Adoption {
+    /// It is the installed core now.
+    Adopted(String),
+    /// It refused the configuration and was dropped; the installed core stays.
+    Refused { version: String, output: String },
+}
+
 /// Manages the core installation directory (`~/.local/share/obscure/core`).
 #[derive(Debug, Clone)]
 pub struct CoreManager {
@@ -256,10 +276,7 @@ impl CoreManager {
 
     /// Installed version tag (e.g. `v26.3.27`), if any.
     pub fn installed_version(&self) -> Option<String> {
-        std::fs::read_to_string(self.dir.join("VERSION"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        read_version(&self.dir.join("VERSION"))
     }
 
     /// Resolves the newest release, pre-releases included.
@@ -449,91 +466,219 @@ impl CoreManager {
         Ok(hex::encode(hasher.finalize()))
     }
 
-    /// `true` if the release list was not consulted in the last day.
+    /// `true` if the release list was not consulted in the last day and no
+    /// attempt failed in the last [`CORE_RETRY_INTERVAL`].
     pub fn core_needs_check(&self) -> bool {
         stamp_older_than(&self.dir.join(CORE_STAMP), CORE_UPDATE_INTERVAL)
+            && stamp_older_than(&self.dir.join(CORE_RETRY_STAMP), CORE_RETRY_INTERVAL)
     }
 
-    fn touch_core_stamp(&self) {
-        let stamp = self.dir.join(CORE_STAMP);
-        let _ = std::fs::write(&stamp, b"");
+    fn touch(&self, stamp: &str) {
+        let _ = std::fs::write(self.dir.join(stamp), b"");
     }
 
-    /// Installs the core if missing and otherwise, at most once a day,
-    /// upgrades it to the newest release. Xray publishes its regular
-    /// releases as pre-releases and only rarely promotes a stable tag, so
-    /// "newest" includes pre-releases. Returns the version in use.
+    /// Installs the newest core if none is installed. Returns the version in
+    /// use.
     ///
     /// # Errors
     ///
-    /// As [`CoreManager::latest_release`] and [`CoreManager::install`], but only when
-    /// no core is installed.
-    pub async fn ensure_latest(&self, progress: impl FnMut(Progress)) -> Result<String> {
-        let mut progress = progress;
-        let installed = if self.is_installed() {
-            self.installed_version()
-        } else {
-            None
-        };
-        if let Some(v) = &installed
-            && !self.core_needs_check()
+    /// As [`CoreManager::latest_release`] and [`CoreManager::install`].
+    pub async fn ensure_installed(&self, mut progress: impl FnMut(Progress)) -> Result<String> {
+        if self.is_installed()
+            && let Some(version) = self.installed_version()
         {
-            return Ok(v.clone());
+            return Ok(version);
         }
         progress(Progress::Resolving);
-        let release = match (self.latest_release().await, &installed) {
-            (Ok(r), _) => r,
-            // Offline with a working core: keep using it.
-            (Err(e), Some(version)) => {
-                tracing::warn!("core update check failed, keeping {version}: {e}");
-                return Ok(version.clone());
-            }
-            (Err(e), None) => return Err(e),
-        };
-        if !is_upgrade(&release.version, installed.as_deref()) {
-            self.touch_core_stamp();
-            return Ok(installed.unwrap_or(release.version));
-        }
-        match (self.install(&release, progress).await, installed) {
-            (Ok(()), _) => {
-                self.touch_core_stamp();
-                Ok(release.version)
-            }
-            // A failed upgrade must not block connecting with a working core;
-            // the stamp postpones the next attempt by a day.
-            (Err(e), Some(version)) => {
-                tracing::warn!(
-                    "core upgrade to {} failed, keeping {version}: {e}",
-                    release.version
-                );
-                self.touch_core_stamp();
-                Ok(version)
-            }
-            (Err(e), None) => Err(e),
+        let release = self.latest_release().await?;
+        self.install(&release, progress).await?;
+        self.touch(CORE_STAMP);
+        Ok(release.version)
+    }
+
+    fn next_dir(&self) -> PathBuf {
+        self.dir.join(NEXT_DIR)
+    }
+
+    /// `None` while another download or adoption holds the lock, in this
+    /// process or another.
+    fn lock_next(&self) -> Result<Option<StagingLock>> {
+        let next = self.next_dir();
+        std::fs::create_dir_all(&next).map_err(|e| Error::io(&next, e))?;
+        let dir = std::fs::File::open(&next).map_err(|e| Error::io(&next, e))?;
+        match dir.try_lock() {
+            Ok(()) => Ok(Some(StagingLock(dir))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(Error::io(&next, e)),
         }
     }
 
-    /// Makes sure the installed core can do tunnel routing, installing the
-    /// newest release (pre-releases included, since the feature is not in a
-    /// stable release yet) when the installed one is too old. Returns the
-    /// version in use and whether the binary was replaced.
+    /// Version of the complete core waiting to be adopted.
+    fn staged_version(&self) -> Option<String> {
+        let next = self.next_dir();
+        read_version(&next.join("VERSION")).filter(|_| next.join("xray").is_file())
+    }
+
+    /// `VERSION` goes first: without it the staged core does not count.
+    fn drop_staged(&self) {
+        let _ = std::fs::remove_file(self.next_dir().join("VERSION"));
+        let _ = std::fs::remove_file(self.next_dir().join("xray"));
+    }
+
+    /// Looks for a newer release, at most once a day, and leaves it ready for
+    /// [`CoreManager::adopt_upgrade`]. The installed core is not touched, so
+    /// this runs beside a connection. Xray publishes its regular releases as
+    /// pre-releases and only rarely promotes a stable tag, so "newer" includes
+    /// pre-releases. Returns the version downloaded, if any.
+    ///
+    /// # Errors
+    ///
+    /// As [`CoreManager::latest_release`] and [`CoreManager::install`]; the next
+    /// attempt is postponed by [`CORE_RETRY_INTERVAL`].
+    pub async fn prepare_upgrade(&self) -> Result<Option<String>> {
+        if !self.core_needs_check() {
+            return Ok(None);
+        }
+        let Some(_lock) = self.lock_next()? else {
+            return Ok(None);
+        };
+        let result = match self.latest_release().await {
+            Ok(release) => self.stage(&release, |_| {}).await,
+            Err(e) => Err(e),
+        };
+        self.touch(if result.is_ok() {
+            CORE_STAMP
+        } else {
+            CORE_RETRY_STAMP
+        });
+        result
+    }
+
+    /// Downloads `release` to the staging directory unless it is there, was
+    /// refused or is no upgrade. The caller holds the lock.
+    async fn stage(
+        &self,
+        release: &Release,
+        progress: impl FnMut(Progress),
+    ) -> Result<Option<String>> {
+        if self.staged_version().as_ref() == Some(&release.version)
+            || read_version(&self.dir.join(REFUSED_FILE)).as_ref() == Some(&release.version)
+            || !is_upgrade(&release.version, self.installed_version().as_deref())
+        {
+            return Ok(None);
+        }
+        self.drop_staged();
+        self.fetch(release, &self.next_dir(), vec!["xray"], progress)
+            .await?;
+        Ok(Some(release.version.clone()))
+    }
+
+    /// Replaces the installed core with the one [`CoreManager::prepare_upgrade`]
+    /// left ready, if it accepts `config`. When both cores refuse `config` the
+    /// configuration is at fault, and the new core keeps waiting. Returns `None`
+    /// when nothing was decided. Call it while no core of ours is starting.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] on a failed write; a core that works stays installed.
+    pub async fn adopt_upgrade(&self, config: &Path) -> Result<Option<Adoption>> {
+        if !self.next_dir().join("VERSION").is_file() {
+            return Ok(None);
+        }
+        let Some(_lock) = self.lock_next()? else {
+            return Ok(None);
+        };
+        self.adopt_staged(config).await
+    }
+
+    /// [`CoreManager::adopt_upgrade`] for a caller that holds the lock.
+    async fn adopt_staged(&self, config: &Path) -> Result<Option<Adoption>> {
+        let next = self.next_dir();
+        let staged_xray = next.join("xray");
+        let Some(version) = read_version(&next.join("VERSION")) else {
+            return Ok(None);
+        };
+        // Without its binary: an adoption was cut short between the renames.
+        if staged_xray.is_file() {
+            if !is_upgrade(&version, self.installed_version().as_deref()) {
+                self.drop_staged();
+                return Ok(None);
+            }
+            if let Err(e) = self.accepts(&staged_xray, config).await {
+                if self.accepts(&self.xray_path(), config).await.is_err() {
+                    return Ok(None);
+                }
+                crate::paths::write_private(&self.dir.join(REFUSED_FILE), version.as_bytes())?;
+                self.drop_staged();
+                return Ok(Some(Adoption::Refused {
+                    version,
+                    output: e.to_string(),
+                }));
+            }
+            std::fs::rename(&staged_xray, self.xray_path())
+                .map_err(|e| Error::io(self.xray_path(), e))?;
+        }
+        let installed = self.dir.join("VERSION");
+        std::fs::rename(next.join("VERSION"), &installed).map_err(|e| Error::io(&installed, e))?;
+        sync_dir(&self.dir);
+        Ok(Some(Adoption::Adopted(version)))
+    }
+
+    /// Runs `xray` on `config` with `-test`. Some cores open the tunnel device
+    /// even then, which one without capabilities may not do; the rest of the
+    /// configuration is what counts in that case.
+    async fn accepts(&self, xray: &Path, config: &Path) -> Result<()> {
+        let core = Supervisor::new(xray.to_path_buf(), self.dir.clone());
+        let result = core.test_config(config).await;
+        if !matches!(&result, Err(Error::ConfigRejected(out)) if out.contains("operation not permitted"))
+        {
+            return result;
+        }
+        let text = std::fs::read(config).map_err(|e| Error::io(config, e))?;
+        let mut value: serde_json::Value = serde_json::from_slice(&text)?;
+        let Some(inbounds) = value["inbounds"].as_array_mut() else {
+            return result;
+        };
+        let before = inbounds.len();
+        inbounds.retain(|i| i["protocol"] != "tun");
+        if inbounds.len() == before {
+            return result;
+        }
+        let without_tunnel = config.with_file_name("config-without-tunnel.json");
+        write_config(&without_tunnel, &value)?;
+        let result = core.test_config(&without_tunnel).await;
+        let _ = std::fs::remove_file(&without_tunnel);
+        result
+    }
+
+    /// Makes sure the installed core can do tunnel routing, upgrading it to
+    /// the newest release (pre-releases included, since the feature is not in
+    /// a stable release yet) when it is too old. Returns the version in use and
+    /// whether the binary was replaced. Call it after
+    /// [`CoreManager::ensure_installed`].
     ///
     /// # Errors
     ///
     /// As [`CoreManager::latest_release`] and [`CoreManager::install`];
-    /// [`Error::Tun`] when the newest release is still too old.
+    /// [`Error::Tun`] when the newest release is still too old and
+    /// [`Error::ConfigRejected`] when it does not take `config`.
     pub async fn ensure_tun_capable(
         &self,
-        progress: impl FnMut(Progress),
+        config: &Path,
+        mut progress: impl FnMut(Progress),
     ) -> Result<(String, bool)> {
-        if self.is_installed()
-            && let Some(v) = self.installed_version()
-            && supports_tun_routing(&v)
-        {
-            return Ok((v, false));
+        let capable = || self.installed_version().filter(|v| supports_tun_routing(v));
+        if let Some(version) = capable() {
+            return Ok((version, false));
         }
-        let mut progress = progress;
         progress(Progress::Resolving);
+        // A background download may be about to deliver it.
+        let _lock = loop {
+            if let Some(lock) = self.lock_next()? {
+                break lock;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
         let release = self.latest_release().await?;
         if !supports_tun_routing(&release.version) {
             return Err(Error::Tun(format!(
@@ -541,8 +686,14 @@ impl CoreManager {
                 release.version
             )));
         }
-        self.install(&release, progress).await?;
-        Ok((release.version, true))
+        self.stage(&release, progress).await?;
+        let refusal = match self.adopt_staged(config).await? {
+            Some(Adoption::Refused { output, .. }) => output,
+            _ => format!("core {} refused the configuration", release.version),
+        };
+        capable()
+            .map(|version| (version, true))
+            .ok_or(Error::ConfigRejected(refusal))
     }
 }
 
@@ -604,6 +755,13 @@ impl CoreManager {
         std::fs::write(&stamp, b"").map_err(|e| Error::io(&stamp, e))?;
         Ok(())
     }
+}
+
+fn read_version(file: &Path) -> Option<String> {
+    std::fs::read_to_string(file)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 fn stamp_older_than(stamp: &Path, interval: Duration) -> bool {
@@ -676,6 +834,16 @@ impl Drop for TempFile {
 fn sync_dir(dir: &Path) {
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
+    }
+}
+
+/// Lock of the staging directory. Unlocked by hand: closing the descriptor
+/// is not enough while a child forked meanwhile still holds a copy of it.
+struct StagingLock(std::fs::File);
+
+impl Drop for StagingLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -838,7 +1006,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = CoreManager::new(dir.path().to_path_buf(), "test");
         assert!(mgr.core_needs_check());
-        mgr.touch_core_stamp();
+        mgr.touch(CORE_STAMP);
         assert!(!mgr.core_needs_check());
     }
 
@@ -925,18 +1093,21 @@ mod tests {
         let api = fake_github(false).await;
         let mgr = CoreManager::new(dir.path().to_path_buf(), "test")
             .with_releases_api(&api, Duration::from_secs(5));
-        let v = mgr
-            .ensure_latest(|_| {})
-            .await
-            .expect("keeps installed core");
-        assert_eq!(v, "v26.9.9");
+        assert!(mgr.prepare_upgrade().await.is_err());
+        assert_eq!(mgr.ensure_installed(|_| {}).await.unwrap(), "v26.9.9");
+        assert_eq!(std::fs::read(mgr.xray_path()).unwrap(), b"x");
         assert!(!mgr.core_needs_check(), "retry postponed");
+        make_older(
+            &dir.path().join(CORE_RETRY_STAMP),
+            CORE_RETRY_INTERVAL + Duration::from_secs(5),
+        );
+        assert!(mgr.core_needs_check(), "due again after an hour");
 
         // Nothing installed: the failure is reported.
         let empty = tempfile::tempdir().unwrap();
         let mgr = CoreManager::new(empty.path().to_path_buf(), "test")
             .with_releases_api(&api, Duration::from_secs(5));
-        assert!(mgr.ensure_latest(|_| {}).await.is_err());
+        assert!(mgr.ensure_installed(|_| {}).await.is_err());
     }
 
     #[tokio::test]
@@ -946,13 +1117,16 @@ mod tests {
         let api = fake_github(true).await;
         let mgr = CoreManager::new(dir.path().to_path_buf(), "test")
             .with_releases_api(&api, Duration::from_millis(500));
-        let started = std::time::Instant::now();
-        let v = tokio::time::timeout(Duration::from_secs(10), mgr.ensure_latest(|_| {}))
+        let v = tokio::time::timeout(Duration::from_millis(400), mgr.ensure_installed(|_| {}))
             .await
-            .expect("must not hang")
-            .expect("falls back to installed core");
+            .expect("an installed core needs no network")
+            .unwrap();
         assert_eq!(v, "v26.9.9");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let check = tokio::time::timeout(Duration::from_secs(10), mgr.prepare_upgrade())
+            .await
+            .expect("must not hang");
+        assert!(matches!(check, Err(Error::Http(_))), "{check:?}");
+        assert!(!mgr.core_needs_check(), "retry postponed");
     }
 
     fn make_older(path: &Path, age: Duration) {
@@ -1379,6 +1553,209 @@ mod tests {
                 .await;
             assert_eq!(got.is_ok(), ok, "{got:?}");
             assert!(ok || matches!(got, Err(Error::TooLarge { max: 999, .. })));
+        }
+    }
+
+    /// A core whose `-test` runs `check` with the configuration in `$c`.
+    fn core_script(check: &str) -> Vec<u8> {
+        format!("#!/bin/sh\n[ \"$2\" = -test ] || exit 0\nc=\"$4\"\n{check}\n").into_bytes()
+    }
+
+    const ACCEPTS: &str = "exit 0";
+    const REFUSES: &str = "echo 'unknown field'; exit 23";
+
+    /// Installs `check` as v26.9.9 and publishes `next` as `version`.
+    async fn upgradable(
+        check: &str,
+        version: &str,
+        next: &str,
+    ) -> (tempfile::TempDir, CoreManager, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = make_zip(&[
+            ("xray", &core_script(check)),
+            ("geoip.dat", b"daily"),
+            ("geosite.dat", b"daily"),
+        ]);
+        let mgr = CoreManager::new(dir.path().join("core"), "test");
+        let base = file_server(vec![("/dgst", dgst_for(&zip)), ("/zip", zip)]).await;
+        let release = Release {
+            version: "v26.9.9".into(),
+            zip_url: format!("{base}/zip"),
+            dgst_url: format!("{base}/dgst"),
+        };
+        mgr.install(&release, |_| {}).await.unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, r#"{"inbounds":[{"protocol":"mixed"}]}"#).unwrap();
+        let mgr = published(mgr, version, Some(next)).await;
+        (dir, mgr, config)
+    }
+
+    /// Makes `version` the newest release; without `next` its download fails.
+    async fn published(mgr: CoreManager, version: &str, next: Option<&str>) -> CoreManager {
+        let files = next.map_or_else(Vec::new, |next| {
+            let zip = make_zip(&[
+                ("xray", &core_script(next)),
+                ("geoip.dat", b"archive"),
+                ("geosite.dat", b"archive"),
+            ]);
+            vec![("/dgst", dgst_for(&zip)), ("/zip", zip)]
+        });
+        let base = file_server(files).await;
+        let asset = asset_name().unwrap();
+        let list = serde_json::json!([{ "tag_name": version, "assets": [
+            { "name": asset, "browser_download_url": format!("{base}/zip") },
+            { "name": format!("{asset}.dgst"), "browser_download_url": format!("{base}/dgst") },
+        ]}]);
+        let api = file_server(vec![(
+            "/releases?per_page=10",
+            list.to_string().into_bytes(),
+        )])
+        .await;
+        for stamp in [CORE_STAMP, CORE_RETRY_STAMP] {
+            let _ = std::fs::remove_file(mgr.dir().join(stamp));
+        }
+        mgr.with_releases_api(&format!("{api}/releases"), Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn upgrade_waits_for_the_next_connection() {
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.10.1", "exit 0 # new").await;
+        let old = std::fs::read(mgr.xray_path()).unwrap();
+        assert_eq!(mgr.adopt_upgrade(&config).await.unwrap(), None);
+        assert_eq!(
+            mgr.prepare_upgrade().await.unwrap().as_deref(),
+            Some("v26.10.1")
+        );
+        assert_eq!(std::fs::read(mgr.xray_path()).unwrap(), old);
+        assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
+        assert_eq!(
+            mgr.prepare_upgrade().await.unwrap(),
+            None,
+            "checked once a day"
+        );
+
+        assert_eq!(
+            mgr.adopt_upgrade(&config).await.unwrap(),
+            Some(Adoption::Adopted("v26.10.1".into()))
+        );
+        assert_eq!(
+            std::fs::read(mgr.xray_path()).unwrap(),
+            core_script("exit 0 # new")
+        );
+        assert_eq!(mgr.installed_version().unwrap(), "v26.10.1");
+        for geo in GEO_FILES {
+            assert_eq!(std::fs::read(mgr.dir().join(geo)).unwrap(), b"daily");
+        }
+        assert_eq!(mgr.adopt_upgrade(&config).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn refused_core_never_downloaded_again() {
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.12.22", REFUSES).await;
+        mgr.prepare_upgrade().await.unwrap();
+        let outcome = mgr.adopt_upgrade(&config).await.unwrap();
+        assert!(
+            matches!(&outcome, Some(Adoption::Refused { version, output })
+                if version == "v26.12.22" && output.contains("unknown field")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(mgr.xray_path()).unwrap(),
+            core_script(ACCEPTS)
+        );
+        assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
+
+        // The download would fail, so an attempt would be an error.
+        let mgr = published(mgr, "v26.12.22", None).await;
+        assert_eq!(mgr.prepare_upgrade().await.unwrap(), None);
+        let mgr = published(mgr, "v26.12.23", Some(ACCEPTS)).await;
+        assert_eq!(
+            mgr.prepare_upgrade().await.unwrap().as_deref(),
+            Some("v26.12.23")
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_config_blames_no_core() {
+        let (_dir, mgr, config) = upgradable(REFUSES, "v26.10.1", REFUSES).await;
+        mgr.prepare_upgrade().await.unwrap();
+        assert_eq!(mgr.adopt_upgrade(&config).await.unwrap(), None);
+        assert_eq!(mgr.staged_version().as_deref(), Some("v26.10.1"));
+        assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
+    }
+
+    #[tokio::test]
+    async fn missing_tunnel_permission_is_no_refusal() {
+        let no_tun =
+            "grep -q '\"tun\"' \"$c\" && { echo 'tun: operation not permitted'; exit 1; }\n";
+        for (rest, adopted) in [(ACCEPTS, true), (REFUSES, false)] {
+            let (_dir, mgr, config) =
+                upgradable(ACCEPTS, "v26.10.1", &format!("{no_tun}{rest}")).await;
+            std::fs::write(
+                &config,
+                r#"{"inbounds":[{"protocol":"mixed"},{"protocol":"tun"}]}"#,
+            )
+            .unwrap();
+            mgr.prepare_upgrade().await.unwrap();
+            let outcome = mgr.adopt_upgrade(&config).await.unwrap();
+            assert_eq!(
+                matches!(outcome, Some(Adoption::Adopted(_))),
+                adopted,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
+                2,
+                "the core and the configuration only"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_upgrades_recover() {
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.10.1", ACCEPTS).await;
+        let next = mgr.next_dir();
+        // Killed while staging: the binary is there, its version is not.
+        mgr.prepare_upgrade().await.unwrap();
+        std::fs::remove_file(next.join("VERSION")).unwrap();
+        assert_eq!(mgr.adopt_upgrade(&config).await.unwrap(), None);
+        assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
+        // Killed while adopting: the binary moved, its version did not.
+        std::fs::remove_file(next.join("xray")).unwrap();
+        std::fs::write(next.join("VERSION"), "v26.10.1\n").unwrap();
+        mgr.adopt_upgrade(&config).await.unwrap();
+        assert_eq!(mgr.installed_version().unwrap(), "v26.10.1");
+    }
+
+    #[tokio::test]
+    async fn download_in_progress_left_alone() {
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.10.1", ACCEPTS).await;
+        let lock = mgr.lock_next().unwrap().expect("free");
+        assert_eq!(mgr.prepare_upgrade().await.unwrap(), None);
+        assert!(mgr.core_needs_check());
+        drop(lock);
+        mgr.prepare_upgrade().await.unwrap().expect("downloaded");
+        let _lock = mgr.lock_next().unwrap().expect("free");
+        assert_eq!(mgr.adopt_upgrade(&config).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn tunnel_needs_a_capable_core() {
+        for (newest, next, ok) in [
+            ("v26.7.11", ACCEPTS, true),
+            ("v26.6.27", ACCEPTS, false),
+            ("v26.7.11", REFUSES, false),
+        ] {
+            let (_dir, mgr, config) = upgradable(ACCEPTS, newest, next).await;
+            std::fs::write(mgr.dir().join("VERSION"), "v26.3.27\n").unwrap();
+            let got = mgr.ensure_tun_capable(&config, |_| {}).await;
+            match (newest, next) {
+                _ if ok => assert_eq!(got.unwrap(), (newest.to_owned(), true)),
+                (_, REFUSES) => assert!(matches!(got, Err(Error::ConfigRejected(_))), "{got:?}"),
+                _ => assert!(matches!(got, Err(Error::Tun(_))), "{got:?}"),
+            }
+            let installed = if ok { newest } else { "v26.3.27" };
+            assert_eq!(mgr.installed_version().unwrap(), installed);
         }
     }
 }

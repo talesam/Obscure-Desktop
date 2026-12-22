@@ -1,4 +1,4 @@
-//! Manual check: resolves and installs a tunnel-capable core into a temp dir.
+//! Manual check: installs the newest core into a temp dir.
 //! `cargo run -p obscure-core --example tun_core`
 use obscure_core::core_manager::{CoreManager, Progress, supports_tun_routing};
 
@@ -6,8 +6,8 @@ use obscure_core::core_manager::{CoreManager, Progress, supports_tun_routing};
 async fn main() {
     let dir = std::env::temp_dir().join("obscure-tun-core-test");
     let mgr = CoreManager::new(dir.clone(), &obscure_core::user_agent("dev"));
-    let (version, replaced) = mgr
-        .ensure_tun_capable(|p| {
+    let version = mgr
+        .ensure_installed(|p| {
             if let Progress::Downloading { received, total } = p
                 && received % (8 << 20) < (1 << 16)
             {
@@ -15,9 +15,9 @@ async fn main() {
             }
         })
         .await
-        .expect("ensure_tun_capable");
+        .expect("ensure_installed");
     println!(
-        "version {version}, replaced {replaced}, supports {}",
+        "version {version}, tunnel routing {}",
         supports_tun_routing(&version)
     );
     let out = std::process::Command::new(dir.join("xray"))

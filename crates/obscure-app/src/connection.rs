@@ -12,7 +12,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gio, glib::clone};
 use obscure_core::access::{AccessEvent, parse_access_line};
 use obscure_core::config::{ConfigOptions, build};
-use obscure_core::core_manager::{CoreManager, Progress};
+use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::links::Server;
 use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
@@ -1192,6 +1192,9 @@ async fn actor(
             return;
         }
     };
+    // After the setup: in tunnel mode a download already running would lose its
+    // connection to the route change. A failed setup needs the updates more.
+    tokio::spawn(refresh_engine(manager, ui.downgrade()));
     let Ready {
         mut core,
         api_port,
@@ -1214,22 +1217,6 @@ async fn actor(
         send(UiEvent::Log(format!("system proxy not applied: {e}")));
     }
     send(UiEvent::Connected { first: true });
-
-    // Refresh geo data in the background at most once a day.
-    if manager.geo_needs_update() {
-        let manager = manager.clone();
-        let ui_geo = ui.clone();
-        tokio::spawn(async move {
-            match manager.update_geo().await {
-                Ok(()) => {
-                    let _ = ui_geo.send_blocking(UiEvent::Log("geo data updated".into()));
-                }
-                Err(e) => {
-                    let _ = ui_geo.send_blocking(UiEvent::Log(format!("geo update failed: {e}")));
-                }
-            }
-        });
-    }
 
     let mut stats = StatsClient::new(api_port).ok();
     let mut meter = RateMeter::default();
@@ -1294,6 +1281,31 @@ async fn actor(
     }
 }
 
+/// Downloads a newer core, for the next connection to adopt, and new geo data,
+/// each at most once a day. Outlives the session it was started from.
+async fn refresh_engine(manager: CoreManager, ui: async_channel::WeakSender<UiEvent>) {
+    let log = |line: String| {
+        tracing::info!("{line}");
+        if let Some(ui) = ui.upgrade() {
+            let _ = ui.send_blocking(UiEvent::Log(line));
+        }
+    };
+    if !manager.is_installed() {
+        return;
+    }
+    match manager.prepare_upgrade().await {
+        Ok(Some(version)) => log(format!("Xray {version} ready for the next connection")),
+        Ok(None) => {}
+        Err(e) => log(format!("core update failed: {e}")),
+    }
+    if manager.geo_needs_update() {
+        match manager.update_geo().await {
+            Ok(()) => log("geo data updated".into()),
+            Err(e) => log(format!("geo update failed: {e}")),
+        }
+    }
+}
+
 /// What a successful setup hands to the session loop.
 struct Ready {
     core: RunningCore,
@@ -1301,7 +1313,7 @@ struct Ready {
     cfg_path: std::path::PathBuf,
 }
 
-/// Installs/updates the core, writes the config, gets tunnel permission,
+/// Installs or upgrades the core, writes the config, gets tunnel permission,
 /// starts Xray and waits for the tunnel route.
 async fn setup_session(
     params: &SessionParams,
@@ -1314,7 +1326,7 @@ async fn setup_session(
     };
     let ui_progress = ui.clone();
     manager
-        .ensure_latest(move |p| {
+        .ensure_installed(move |p| {
             let _ = ui_progress.send_blocking(UiEvent::Progress(p));
         })
         .await?;
@@ -1347,6 +1359,17 @@ async fn setup_session(
     let cfg_path = paths::runtime_config_file();
     write_config(&cfg_path, &cfg)?;
 
+    match manager.adopt_upgrade(&cfg_path).await {
+        Ok(Some(Adoption::Adopted(version))) => {
+            send(UiEvent::Log(format!("Xray {version} installed")));
+        }
+        Ok(Some(Adoption::Refused { version, output })) => send(UiEvent::Log(format!(
+            "Xray {version} refused this configuration, keeping the installed one: {output}"
+        ))),
+        Ok(None) => {}
+        Err(e) => send(UiEvent::Log(format!("core upgrade not installed: {e}"))),
+    }
+
     // Tunnel mode: the binary needs file capabilities. Ask once through
     // polkit; a core update replaces the binary, so this is re-checked on
     // every connection.
@@ -1355,7 +1378,7 @@ async fn setup_session(
         // routes: the tunnel would "connect" and carry nothing. Upgrade first.
         let ui_progress = ui.clone();
         let (version, replaced) = manager
-            .ensure_tun_capable(move |p| {
+            .ensure_tun_capable(&cfg_path, move |p| {
                 let _ = ui_progress.send_blocking(UiEvent::Progress(p));
             })
             .await?;
