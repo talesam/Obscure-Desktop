@@ -19,7 +19,7 @@ built with Rust, GTK4 and libadwaita.
 ---
 
 Obscure is for people who just want to connect. Paste a link, press **Connect**, done.
-No protocol names on the main screen, no configuration files, no root.
+No forms to fill in, no configuration files, no root.
 
 ## Highlights
 

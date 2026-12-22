@@ -13,7 +13,7 @@
     </p>
     <p>Features:</p>
     <ul>
-      <li>One Connect button, no technical terms on the main screen</li>
+      <li>One Connect button; the technical settings stay out of the way</li>
       <li>Imports vless, vmess, trojan and shadowsocks links, as well as subscriptions</li>
       <li>Applies the system proxy on GNOME and KDE, no root required</li>
       <li>Downloads and updates Xray-core automatically, with integrity checks</li>

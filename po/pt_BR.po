@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: obscure 0.1.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-10-10 20:46-0300\n"
+"POT-Creation-Date: 2026-12-22 19:25-0300\n"
 "PO-Revision-Date: 2026-09-20 19:23\n"
 "Last-Translator: Tales A. Mendonça <talesam@gmail.com>\n"
 "Language-Team: Português do Brasil\n"
@@ -26,7 +26,7 @@ msgid "Proxy Client"
 msgstr "Cliente de proxy"
 
 #. Translators: the slogan of the app
-#: data/io.github.talesam.Obscure.desktop.in.in:6 crates/obscure-app/src/ui/window.blp:38 crates/obscure-app/src/application.rs:498
+#: data/io.github.talesam.Obscure.desktop.in.in:6 crates/obscure-app/src/ui/window.blp:60 crates/obscure-app/src/application.rs:561
 msgid "Connect. That's it."
 msgstr "Conecte-se. Só isso."
 
@@ -48,8 +48,8 @@ msgid "Features:"
 msgstr "Recursos:"
 
 #: data/io.github.talesam.Obscure.metainfo.xml.in.in:16
-msgid "One Connect button, no technical terms on the main screen"
-msgstr "Um botão Conectar, sem termos técnicos na tela principal"
+msgid "One Connect button; the technical settings stay out of the way"
+msgstr "Um único botão Conectar; as configurações técnicas ficam fora do caminho"
 
 #: data/io.github.talesam.Obscure.metainfo.xml.in.in:17
 msgid "Imports vless, vmess, trojan and shadowsocks links, as well as subscriptions"
@@ -95,11 +95,11 @@ msgstr "Registrar um atalho global pelo portal GlobalShortcuts"
 msgid "Connect automatically when the app starts"
 msgstr "Conectar automaticamente ao iniciar o app"
 
-#: crates/obscure-app/src/ui/window.blp:17 crates/obscure-app/src/ui/window.blp:51 crates/obscure-app/src/ui/import-dialog.blp:5
+#: crates/obscure-app/src/ui/window.blp:25 crates/obscure-app/src/ui/window.blp:73 crates/obscure-app/src/ui/import-dialog.blp:5
 msgid "Add Server"
 msgstr "Adicionar servidor"
 
-#: crates/obscure-app/src/ui/window.blp:24
+#: crates/obscure-app/src/ui/window.blp:32 crates/obscure-app/src/ui/shortcuts-dialog.blp:14
 msgid "Main Menu"
 msgstr "Menu principal"
 
@@ -107,111 +107,119 @@ msgstr "Menu principal"
 msgid "A custom configuration is in use instead of the chosen server."
 msgstr "Uma configuração personalizada está em uso no lugar do servidor escolhido."
 
-#: crates/obscure-app/src/ui/window.blp:39
+#: crates/obscure-app/src/ui/window.blp:41 crates/obscure-app/src/ui/json-dialog.blp:30
+msgid "Back to Automatic"
+msgstr "Voltar ao automático"
+
+#: crates/obscure-app/src/ui/window.blp:48
+msgid "Close"
+msgstr "Fechar"
+
+#: crates/obscure-app/src/ui/window.blp:61
 msgid "Paste a link or a subscription to get started."
 msgstr "Cole um link ou uma assinatura para começar."
 
-#: crates/obscure-app/src/ui/window.blp:152 crates/obscure-app/src/window.rs:625 crates/obscure-app/src/tray.rs:83
+#: crates/obscure-app/src/ui/window.blp:180 crates/obscure-app/src/window.rs:767 crates/obscure-app/src/tray.rs:83
 msgid "Connect"
 msgstr "Conectar"
 
-#: crates/obscure-app/src/ui/window.blp:164
+#: crates/obscure-app/src/ui/window.blp:192
 msgid "How to apply"
 msgstr "Como aplicar"
 
-#: crates/obscure-app/src/ui/window.blp:172
+#: crates/obscure-app/src/ui/window.blp:199
 msgid "System proxy"
 msgstr "Proxy do sistema"
 
-#: crates/obscure-app/src/ui/window.blp:173
+#: crates/obscure-app/src/ui/window.blp:200
 msgid "Browsers and most apps use the connection. No administrator password needed."
 msgstr "Navegadores e a maioria dos apps passam a usar a conexão. Não precisa de senha de administrador."
 
-#: crates/obscure-app/src/ui/window.blp:178
+#: crates/obscure-app/src/ui/window.blp:205
 msgid "Local proxy only"
 msgstr "Só proxy local"
 
-#: crates/obscure-app/src/ui/window.blp:183
+#: crates/obscure-app/src/ui/window.blp:210
 msgid "Tunnel"
 msgstr "Túnel"
 
-#: crates/obscure-app/src/ui/window.blp:184
+#: crates/obscure-app/src/ui/window.blp:211
 msgid "All traffic from this computer, every app. Asks for your password."
 msgstr "Todo o tráfego deste computador, de todos os apps. Pede sua senha."
 
-#: crates/obscure-app/src/ui/window.blp:190
+#: crates/obscure-app/src/ui/window.blp:217
 msgid "What goes through the connection"
 msgstr "O que passa pela conexão"
 
-#: crates/obscure-app/src/ui/window.blp:198
+#: crates/obscure-app/src/ui/window.blp:225
 msgid "Smart"
 msgstr "Inteligente"
 
-#: crates/obscure-app/src/ui/window.blp:199
+#: crates/obscure-app/src/ui/window.blp:226
 msgid "Everything, except local network addresses. Ads are blocked."
 msgstr "Tudo, exceto endereços da rede local. Anúncios são bloqueados."
 
-#: crates/obscure-app/src/ui/window.blp:204
+#: crates/obscure-app/src/ui/window.blp:231
 msgid "Everything"
 msgstr "Tudo"
 
-#: crates/obscure-app/src/ui/window.blp:205
+#: crates/obscure-app/src/ui/window.blp:232
 msgid "All traffic goes through the connection, except local network addresses."
 msgstr "Todo o tráfego passa pela conexão, exceto endereços da rede local."
 
-#: crates/obscure-app/src/ui/window.blp:211
+#: crates/obscure-app/src/ui/window.blp:238
 msgid "Subscriptions"
 msgstr "Assinaturas"
 
-#: crates/obscure-app/src/ui/window.blp:224
+#: crates/obscure-app/src/ui/window.blp:258
 msgid "Servers"
 msgstr "Servidores"
 
-#: crates/obscure-app/src/ui/window.blp:233
+#: crates/obscure-app/src/ui/window.blp:272
 msgid "Automatic"
 msgstr "Automático"
 
-#: crates/obscure-app/src/ui/window.blp:234
+#: crates/obscure-app/src/ui/window.blp:273
 msgid "Tests all servers when you connect and picks the quickest one."
 msgstr "Testa todos os servidores ao conectar e escolhe o mais rápido."
 
-#: crates/obscure-app/src/ui/window.blp:244
+#: crates/obscure-app/src/ui/window.blp:283
 msgid "Automatic: fastest server"
 msgstr "Automático: servidor mais rápido"
 
-#: crates/obscure-app/src/ui/window.blp:250
+#: crates/obscure-app/src/ui/window.blp:289
 msgid "Measure the response time of every server"
 msgstr "Medir o tempo de resposta de todos os servidores"
 
-#: crates/obscure-app/src/ui/window.blp:255
+#: crates/obscure-app/src/ui/window.blp:294
 msgid "Test All"
 msgstr "Testar todos"
 
-#: crates/obscure-app/src/ui/window.blp:285
+#: crates/obscure-app/src/ui/window.blp:329
 msgid "_Import from File…"
 msgstr "_Importar de arquivo…"
 
-#: crates/obscure-app/src/ui/window.blp:290
+#: crates/obscure-app/src/ui/window.blp:334
 msgid "_Live Connections"
 msgstr "_Conexões ao vivo"
 
-#: crates/obscure-app/src/ui/window.blp:295
+#: crates/obscure-app/src/ui/window.blp:339
 msgid "_Connection Log"
 msgstr "_Log da conexão"
 
-#: crates/obscure-app/src/ui/window.blp:300
+#: crates/obscure-app/src/ui/window.blp:344
 msgid "_Copy Environment Variables"
 msgstr "_Copiar variáveis de ambiente"
 
-#: crates/obscure-app/src/ui/window.blp:307
+#: crates/obscure-app/src/ui/window.blp:351
 msgid "_Preferences"
 msgstr "_Preferências"
 
-#: crates/obscure-app/src/ui/window.blp:312
+#: crates/obscure-app/src/ui/window.blp:356
 msgid "_Keyboard Shortcuts"
 msgstr "_Atalhos de teclado"
 
-#: crates/obscure-app/src/ui/window.blp:317
+#: crates/obscure-app/src/ui/window.blp:361
 msgid "_About Obscure"
 msgstr "_Sobre o Obscure"
 
@@ -223,23 +231,23 @@ msgstr "Geral"
 msgid "Add the copied link"
 msgstr "Adicionar o link copiado"
 
-#: crates/obscure-app/src/ui/shortcuts-dialog.blp:9 crates/obscure-app/src/ui/preferences-dialog.blp:5
+#: crates/obscure-app/src/ui/shortcuts-dialog.blp:19 crates/obscure-app/src/ui/preferences-dialog.blp:5
 msgid "Preferences"
 msgstr "Preferências"
 
-#: crates/obscure-app/src/ui/shortcuts-dialog.blp:14
+#: crates/obscure-app/src/ui/shortcuts-dialog.blp:24
 msgid "Keyboard Shortcuts"
 msgstr "Atalhos de teclado"
 
-#: crates/obscure-app/src/ui/shortcuts-dialog.blp:19 crates/obscure-app/src/ui/connections-dialog.blp:5
+#: crates/obscure-app/src/ui/shortcuts-dialog.blp:29 crates/obscure-app/src/ui/connections-dialog.blp:5 crates/obscure-app/src/ui/connections-dialog.blp:92
 msgid "Live Connections"
 msgstr "Conexões ao vivo"
 
-#: crates/obscure-app/src/ui/shortcuts-dialog.blp:24
+#: crates/obscure-app/src/ui/shortcuts-dialog.blp:34
 msgid "Close Window"
 msgstr "Fechar janela"
 
-#: crates/obscure-app/src/ui/shortcuts-dialog.blp:29 crates/obscure-app/src/tray.rs:101
+#: crates/obscure-app/src/ui/shortcuts-dialog.blp:39 crates/obscure-app/src/tray.rs:101
 msgid "Quit"
 msgstr "Sair"
 
@@ -327,386 +335,402 @@ msgstr "Editar a configuração do motor"
 msgid "See or replace the JSON that Obscure sends to Xray."
 msgstr "Veja ou substitua o JSON que o Obscure envia ao Xray."
 
-#: crates/obscure-app/src/ui/import-dialog.blp:17 crates/obscure-app/src/window.rs:588 crates/obscure-app/src/window.rs:617 crates/obscure-app/src/window.rs:729 crates/obscure-app/src/preferences_dialog.rs:236
+#: crates/obscure-app/src/ui/import-dialog.blp:18 crates/obscure-app/src/window.rs:759 crates/obscure-app/src/window.rs:917 crates/obscure-app/src/preferences_dialog.rs:258
 msgid "Cancel"
 msgstr "Cancelar"
 
-#: crates/obscure-app/src/ui/import-dialog.blp:23 crates/obscure-app/src/preferences_dialog.rs:236
+#: crates/obscure-app/src/ui/import-dialog.blp:24 crates/obscure-app/src/preferences_dialog.rs:258
 msgid "Add"
 msgstr "Adicionar"
 
-#: crates/obscure-app/src/ui/import-dialog.blp:42
+#: crates/obscure-app/src/ui/import-dialog.blp:43
 msgid "Paste server links (one per line) or the address of your subscription."
 msgstr "Cole links de servidores (um por linha) ou o endereço da sua assinatura."
 
-#: crates/obscure-app/src/ui/import-dialog.blp:79
+#: crates/obscure-app/src/ui/import-dialog.blp:85
 msgid "Paste"
 msgstr "Colar"
 
-#: crates/obscure-app/src/ui/import-dialog.blp:84
+#: crates/obscure-app/src/ui/import-dialog.blp:90
 msgid "Read a QR code from an image file"
 msgstr "Ler um QR code de um arquivo de imagem"
 
-#: crates/obscure-app/src/ui/import-dialog.blp:89
+#: crates/obscure-app/src/ui/import-dialog.blp:95
 msgid "QR from Image"
 msgstr "QR de imagem"
 
-#: crates/obscure-app/src/ui/import-dialog.blp:94
+#: crates/obscure-app/src/ui/import-dialog.blp:100
 msgid "Take a screenshot and read the QR code in it"
 msgstr "Capturar a tela e ler o QR code que estiver nela"
 
-#: crates/obscure-app/src/ui/import-dialog.blp:99
+#: crates/obscure-app/src/ui/import-dialog.blp:105
 msgid "QR from Screen"
 msgstr "QR da tela"
 
-#: crates/obscure-app/src/application.rs:124
+#: crates/obscure-app/src/application.rs:135
 msgid "The system proxy settings from a previous session were restored."
 msgstr "As configurações de proxy do sistema da sessão anterior foram restauradas."
 
-#: crates/obscure-app/src/application.rs:198
+#: crates/obscure-app/src/application.rs:223
 msgid "Start hidden in the tray (used by autostart)"
 msgstr "Iniciar oculto na bandeja (usado pela inicialização automática)"
 
-#: crates/obscure-app/src/application.rs:224
+#: crates/obscure-app/src/application.rs:231
 msgid "Show the version"
 msgstr "Mostra a versão"
 
 #. Translators: replace with your name and, optionally, e-mail.
-#: crates/obscure-app/src/application.rs:495
+#: crates/obscure-app/src/application.rs:558
 msgid "translator-credits"
 msgstr ""
 
-#: crates/obscure-app/src/application.rs:499
+#: crates/obscure-app/src/application.rs:562
 msgid "Obscure uses Xray-core, downloaded separately on first run."
 msgstr "O Obscure usa o Xray-core, baixado separadamente na primeira execução."
 
-#: crates/obscure-app/src/application.rs:505
+#: crates/obscure-app/src/application.rs:568
 msgid "Project plan"
 msgstr "Plano do projeto"
 
-#: crates/obscure-app/src/window.rs:235
+#: crates/obscure-app/src/window.rs:273
 msgid "The clipboard does not contain a server link."
 msgstr "A área de transferência não contém um link de servidor."
 
-#: crates/obscure-app/src/window.rs:257
+#: crates/obscure-app/src/window.rs:295
 msgid "Text files"
 msgstr "Arquivos de texto"
 
-#: crates/obscure-app/src/window.rs:264
+#: crates/obscure-app/src/window.rs:302
 msgid "Import servers from a file"
 msgstr "Importar servidores de um arquivo"
 
-#: crates/obscure-app/src/window.rs:299
+#: crates/obscure-app/src/window.rs:325
 msgid "Could not read that file."
 msgstr "Não foi possível ler esse arquivo."
 
-#: crates/obscure-app/src/window.rs:387
+#: crates/obscure-app/src/window.rs:417
 msgid "Environment variables copied. Paste them in a terminal."
 msgstr "Variáveis de ambiente copiadas. Cole em um terminal."
 
-#: crates/obscure-app/src/window.rs:535
+#: crates/obscure-app/src/window.rs:672
+msgid "Data used"
+msgstr "Dados usados"
+
+#: crates/obscure-app/src/window.rs:683 crates/obscure-app/src/window.rs:691
 msgid "Update now"
 msgstr "Atualizar agora"
 
-#: crates/obscure-app/src/window.rs:565
+#: crates/obscure-app/src/window.rs:714 crates/obscure-app/src/window.rs:718
 msgid "Remove subscription"
 msgstr "Remover assinatura"
 
-#: crates/obscure-app/src/window.rs:582
+#: crates/obscure-app/src/window.rs:734
 msgid "Remove “%s” and all its servers?"
 msgstr "Remover “%s” e todos os seus servidores?"
 
-#: crates/obscure-app/src/window.rs:584
+#: crates/obscure-app/src/window.rs:735
 msgid "You can add the subscription again later by pasting its address."
 msgstr "Você pode adicionar a assinatura de novo depois colando o endereço."
 
-#: crates/obscure-app/src/window.rs:589 crates/obscure-app/src/window.rs:730 crates/obscure-app/src/ui/server-dialog.blp:82
+#: crates/obscure-app/src/window.rs:736 crates/obscure-app/src/window.rs:898 crates/obscure-app/src/ui/server-dialog.blp:95
 msgid "Remove"
 msgstr "Remover"
 
-#: crates/obscure-app/src/window.rs:609 crates/obscure-app/src/tray.rs:81
+#: crates/obscure-app/src/window.rs:751 crates/obscure-app/src/tray.rs:81
 msgid "Disconnect"
 msgstr "Desconectar"
 
-#: crates/obscure-app/src/window.rs:708
+#: crates/obscure-app/src/window.rs:876 crates/obscure-app/src/window.rs:880
 msgid "Server details"
 msgstr "Detalhes do servidor"
 
-#: crates/obscure-app/src/window.rs:725
+#: crates/obscure-app/src/window.rs:896
 msgid "Remove “%s”?"
 msgstr "Remover “%s”?"
 
-#: crates/obscure-app/src/window.rs:726
+#: crates/obscure-app/src/window.rs:897
 msgid "You can add it again later by pasting its link."
 msgstr "Você pode adicioná-lo de novo depois colando o link."
 
-#: crates/obscure-app/src/window.rs:752
+#: crates/obscure-app/src/window.rs:949 crates/obscure-app/src/humanize.rs:71
+msgid "The server did not respond to the latency test."
+msgstr "O servidor não respondeu ao teste de latência."
+
+#: crates/obscure-app/src/window.rs:960
+msgid "Back to the automatic configuration."
+msgstr "De volta à configuração automática."
+
+#: crates/obscure-app/src/window.rs:961
+msgid "Undo"
+msgstr "Desfazer"
+
+#: crates/obscure-app/src/window.rs:995
 msgid "That file is too large to be a list of servers."
 msgstr "Esse arquivo é grande demais para ser uma lista de servidores."
 
-#: crates/obscure-app/src/window.rs:756
+#: crates/obscure-app/src/window.rs:999
 msgid "Nothing changes on the system. Point the programs you want at 127.0.0.1:%s."
 msgstr "Nada muda no sistema. Aponte os programas que quiser para 127.0.0.1:%s."
 
-#: crates/obscure-app/src/window.rs:762
+#: crates/obscure-app/src/window.rs:1006
 msgid "These servers were already added."
 msgstr "Esses servidores já estavam adicionados."
 
-#: crates/obscure-app/src/window.rs:764
+#: crates/obscure-app/src/window.rs:1008
 msgid "%n server added."
 msgid_plural "%n servers added."
 msgstr[0] "%n servidor adicionado."
 msgstr[1] "%n servidores adicionados."
 
-#: crates/obscure-app/src/window.rs:770
+#: crates/obscure-app/src/window.rs:1014
 msgid "Downloading the subscription…"
 msgstr "Baixando a assinatura…"
 
-#: crates/obscure-app/src/window.rs:775
+#: crates/obscure-app/src/window.rs:1019
 msgid "Subscription updated: %n server."
 msgid_plural "Subscription updated: %n servers."
 msgstr[0] "Assinatura atualizada: %n servidor."
 msgstr[1] "Assinatura atualizada: %n servidores."
 
-#: crates/obscure-app/src/connection.rs:228 crates/obscure-app/src/connection.rs:970 crates/obscure-app/src/connection.rs:987 crates/obscure-app/src/connection.rs:1078
+#: crates/obscure-app/src/connection.rs:347 crates/obscure-app/src/connection.rs:1269 crates/obscure-app/src/connection.rs:1282 crates/obscure-app/src/connection.rs:1302 crates/obscure-app/src/connection.rs:1307 crates/obscure-app/src/connection.rs:1332 crates/obscure-app/src/connection.rs:1385
 msgid "Disconnected"
 msgstr "Desconectado"
 
-#: crates/obscure-app/src/connection.rs:881
-msgid "Finding the fastest server…"
-msgstr "Procurando o servidor mais rápido…"
+#: crates/obscure-app/src/connection.rs:378 crates/obscure-app/src/humanize.rs:69
+msgid "Could not read or write Obscure's files."
+msgstr "Não foi possível ler ou gravar os arquivos do Obscure."
 
-#: crates/obscure-app/src/connection.rs:911
-msgid "Choose a server to connect"
-msgstr "Escolha um servidor para conectar"
+#: crates/obscure-app/src/connection.rs:379
+msgid "Changes not saved. They will be lost when you quit."
+msgstr "Alterações não salvas. Elas serão perdidas ao sair."
 
-#: crates/obscure-app/src/connection.rs:929 crates/obscure-app/src/connection.rs:1048
-msgid "Connecting…"
-msgstr "Conectando…"
-
-#: crates/obscure-app/src/connection.rs
-msgid "No answer. Trying another server…"
-msgstr "Sem resposta. Tentando outro servidor…"
-
-#: crates/obscure-app/src/connection.rs
-msgid "Trying to connect again. Until then, sites open without the protected connection."
-msgstr "Tentando conectar de novo. Até lá, os sites abrem sem a conexão protegida."
-
-#: crates/obscure-app/src/connection.rs
-msgid "The system proxy could not be turned off, so sites may not open. Turn it off in the network settings of your system."
-msgstr "Não foi possível desligar o proxy do sistema, e os sites podem não abrir. Desligue-o nas configurações de rede do sistema."
-
-#: crates/obscure-app/src/connection.rs:992
+#: crates/obscure-app/src/connection.rs:1073
 msgid "Disconnecting…"
 msgstr "Desconectando…"
 
-#: crates/obscure-app/src/connection.rs:1015
-msgid "Preparing the connection engine…"
-msgstr "Preparando o motor de conexão…"
+#: crates/obscure-app/src/connection.rs:1173
+msgid "Finding the fastest server…"
+msgstr "Procurando o servidor mais rápido…"
 
-#: crates/obscure-app/src/connection.rs:1026
-msgid "Downloading the connection engine: %a of %b MB"
-msgstr "Baixando o motor de conexão: %a de %b MB"
+#: crates/obscure-app/src/connection.rs:1229
+msgid "Choose a server to connect"
+msgstr "Escolha um servidor para conectar"
 
-#: crates/obscure-app/src/connection.rs:1029
-msgid "Downloading the connection engine: %a MB"
-msgstr "Baixando o motor de conexão: %a MB"
+#: crates/obscure-app/src/connection.rs:1236 crates/obscure-app/src/connection.rs:1311 crates/obscure-app/src/connection.rs:1378 crates/obscure-app/src/connection.rs:1402
+msgid "Connecting…"
+msgstr "Conectando…"
 
-#: crates/obscure-app/src/connection.rs:1034
-msgid "Verifying the download…"
-msgstr "Verificando o download…"
-
-#: crates/obscure-app/src/connection.rs:1036
-msgid "Installing the connection engine…"
-msgstr "Instalando o motor de conexão…"
-
-#: crates/obscure-app/src/connection.rs:1113
-msgid "Waiting for your permission…"
-msgstr "Aguardando sua permissão…"
-
-#: crates/obscure-app/src/connection.rs:1065
-msgid "Connected · system proxy active"
-msgstr "Conectado · proxy do sistema ativo"
-
-#: crates/obscure-app/src/connection.rs:1066
-msgid "Connected · local proxy only"
-msgstr "Conectado · só proxy local"
-
-#: crates/obscure-app/src/connection.rs:1067
-msgid "Connected · all traffic through the tunnel"
-msgstr "Conectado · todo o tráfego pelo túnel"
-
-#: crates/obscure-app/src/connection.rs:1072
-msgid "Connected"
-msgstr "Conectado"
-
-#: crates/obscure-app/src/connection.rs:1090
+#: crates/obscure-app/src/connection.rs:1315
 msgid "Connection failed"
 msgstr "Falha na conexão"
 
-#: crates/obscure-app/src/connection.rs:1472
+#: crates/obscure-app/src/connection.rs:1347
+msgid "Preparing the connection engine…"
+msgstr "Preparando o motor de conexão…"
+
+#: crates/obscure-app/src/connection.rs:1358
+msgid "Downloading the connection engine: %a of %b MB"
+msgstr "Baixando o motor de conexão: %a de %b MB"
+
+#: crates/obscure-app/src/connection.rs:1361
+msgid "Downloading the connection engine: %a MB"
+msgstr "Baixando o motor de conexão: %a MB"
+
+#: crates/obscure-app/src/connection.rs:1366
+msgid "Verifying the download…"
+msgstr "Verificando o download…"
+
+#: crates/obscure-app/src/connection.rs:1368
+msgid "Installing the connection engine…"
+msgstr "Instalando o motor de conexão…"
+
+#: crates/obscure-app/src/connection.rs:1404
+msgid "No answer. Trying another server…"
+msgstr "Sem resposta. Tentando outro servidor…"
+
+#: crates/obscure-app/src/connection.rs:1407
+msgid "Waiting for your permission…"
+msgstr "Aguardando sua permissão…"
+
+#: crates/obscure-app/src/connection.rs:1428 crates/obscure-app/src/humanize.rs:66
+msgid "Could not change the system proxy. The local connection is still available."
+msgstr "Não foi possível alterar o proxy do sistema. A conexão local continua disponível."
+
+#: crates/obscure-app/src/connection.rs:1430
+msgid "Connected · system proxy active"
+msgstr "Conectado · proxy do sistema ativo"
+
+#: crates/obscure-app/src/connection.rs:1431
+msgid "Connected · local proxy only"
+msgstr "Conectado · só proxy local"
+
+#: crates/obscure-app/src/connection.rs:1432
+msgid "Connected · all traffic through the tunnel"
+msgstr "Conectado · todo o tráfego pelo túnel"
+
+#: crates/obscure-app/src/connection.rs:1439 crates/obscure-app/src/connection.rs:1449
+msgid "Connected"
+msgstr "Conectado"
+
+#: crates/obscure-app/src/connection.rs:2018
+msgid "Trying to connect again. Until then, sites open without the protected connection."
+msgstr "Tentando conectar de novo. Até lá, os sites abrem sem a conexão protegida."
+
+#: crates/obscure-app/src/connection.rs:2023
+msgid "The system proxy could not be turned off, so sites may not open. Turn it off in the network settings of your system."
+msgstr "Não foi possível desligar o proxy do sistema, e os sites podem não abrir. Desligue-o nas configurações de rede do sistema."
+
+#: crates/obscure-app/src/connection.rs:2030
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Não foi possível ler os servidores salvos. Uma cópia foi mantida ao lado do arquivo de configurações e a lista começa vazia."
 
-#: crates/obscure-app/src/connection.rs:1472
+#: crates/obscure-app/src/connection.rs:2033
 msgid "Some saved servers or settings could not be read and were left out. A copy of the original was kept next to the settings file."
 msgstr "Alguns servidores ou configurações salvos não puderam ser lidos e ficaram de fora. Uma cópia do original foi mantida ao lado do arquivo de configurações."
 
-#: crates/obscure-app/src/connection.rs:1472
+#: crates/obscure-app/src/connection.rs:2036
 msgid "Not all saved servers and settings could be read and no copy could be made. Changes made now will not be saved."
 msgstr "Não foi possível ler todos os servidores e configurações salvos nem fazer uma cópia. As mudanças feitas agora não serão salvas."
 
 #: crates/obscure-app/src/humanize.rs:9
+msgid "The configuration needs an inbound on 127.0.0.1 port %s, the local port in Preferences."
+msgstr "A configuração precisa de um inbound em 127.0.0.1, porta %s, a porta local das Preferências."
+
+#: crates/obscure-app/src/humanize.rs:17
 msgid "This kind of link is not supported yet: %s"
 msgstr "Este tipo de link ainda não é suportado: %s"
 
-#: crates/obscure-app/src/humanize.rs:11
+#: crates/obscure-app/src/humanize.rs:19
 msgid "The link looks incomplete or invalid."
 msgstr "O link parece incompleto ou inválido."
 
-#: crates/obscure-app/src/humanize.rs:12
+#: crates/obscure-app/src/humanize.rs:20
 msgid "The internet connection took too long."
 msgstr "A conexão com a internet demorou demais."
 
-#: crates/obscure-app/src/humanize.rs:14
+#: crates/obscure-app/src/humanize.rs:22
 msgid "Could not reach the internet to download the connection engine."
 msgstr "Não foi possível acessar a internet para baixar o motor de conexão."
 
-#: crates/obscure-app/src/humanize.rs:17
+#: crates/obscure-app/src/humanize.rs:28
 msgid "Could not download the connection engine. Try again later."
 msgstr "Não foi possível baixar o motor de conexão. Tente novamente mais tarde."
 
-#: crates/obscure-app/src/humanize.rs:22
+#: crates/obscure-app/src/humanize.rs:31
 msgid "The engine is missing the file %s, and it could not be downloaded. Check your internet connection."
 msgstr "Falta ao motor o arquivo %s, e não foi possível baixá-lo. Verifique sua conexão com a internet."
 
-#: crates/obscure-app/src/humanize.rs:20
+#: crates/obscure-app/src/humanize.rs:35
 msgid "The downloaded file is corrupted. It will be downloaded again on the next attempt."
 msgstr "O arquivo baixado está corrompido. O download será refeito na próxima tentativa."
 
-#: crates/obscure-app/src/humanize.rs:22
+#: crates/obscure-app/src/humanize.rs:37
 msgid "Could not extract the connection engine."
 msgstr "Não foi possível extrair o motor de conexão."
 
-#: crates/obscure-app/src/humanize.rs:23
+#: crates/obscure-app/src/humanize.rs:38
 msgid "The connection engine has not been downloaded yet."
 msgstr "O motor de conexão ainda não foi baixado."
 
-#: crates/obscure-app/src/humanize.rs:26
+#: crates/obscure-app/src/humanize.rs:41
 msgid "Check the server's public key."
 msgstr "Verifique a chave pública do servidor."
 
-#: crates/obscure-app/src/humanize.rs:28
+#: crates/obscure-app/src/humanize.rs:43
 msgid "The server identifier is not valid."
 msgstr "O identificador do servidor não é válido."
 
-#: crates/obscure-app/src/humanize.rs:30
+#: crates/obscure-app/src/humanize.rs:45
 msgid "Check the server details."
 msgstr "Verifique os dados do servidor."
 
-#: crates/obscure-app/src/humanize.rs:34
+#: crates/obscure-app/src/humanize.rs:49
 msgid "This server has a configuration the engine did not accept."
 msgstr "Este servidor tem uma configuração que o motor não aceitou."
 
-#: crates/obscure-app/src/humanize.rs:41
-msgid "The local port is already in use by another program. Change it in Preferences."
-msgstr "A porta local já está em uso por outro programa. Mude a porta nas Preferências."
-
-#: crates/obscure-app/src/humanize.rs:44
+#: crates/obscure-app/src/humanize.rs:57
 msgid "The connection engine stopped unexpectedly."
 msgstr "O motor de conexão encerrou inesperadamente."
 
-#: crates/obscure-app/src/humanize.rs:47
+#: crates/obscure-app/src/humanize.rs:59
 msgid "The server did not answer. Check your internet connection or choose another server."
 msgstr "O servidor não respondeu. Verifique sua conexão com a internet ou escolha outro servidor."
 
-#: crates/obscure-app/src/humanize.rs:48
+#: crates/obscure-app/src/humanize.rs:62
 msgid "The tunnel came up but no traffic passes through it. Check the connection log."
 msgstr "O túnel subiu, mas nenhum tráfego passa por ele. Veja o log da conexão."
 
-#: crates/obscure-app/src/humanize.rs:50
+#: crates/obscure-app/src/humanize.rs:64
 msgid "The connection engine did not respond in time."
 msgstr "O motor de conexão não respondeu a tempo."
 
-#: crates/obscure-app/src/humanize.rs:52
-msgid "Could not change the system proxy. The local connection is still available."
-msgstr "Não foi possível alterar o proxy do sistema. A conexão local continua disponível."
-
-#: crates/obscure-app/src/humanize.rs:54
+#: crates/obscure-app/src/humanize.rs:68
 msgid "Could not notify the system about the new proxy."
 msgstr "Não foi possível avisar o sistema sobre o novo proxy."
 
-#: crates/obscure-app/src/humanize.rs:55
-msgid "Could not read or write Obscure's files."
-msgstr "Não foi possível ler ou gravar os arquivos do Obscure."
-
-#: crates/obscure-app/src/connection.rs:291
-msgid "Changes not saved. They will be lost when you quit."
-msgstr "Alterações não salvas. Elas serão perdidas ao sair."
-
-#: crates/obscure-app/src/humanize.rs:56
+#: crates/obscure-app/src/humanize.rs:70
 msgid "Could not read traffic statistics."
 msgstr "Não foi possível ler as estatísticas de tráfego."
 
-#: crates/obscure-app/src/humanize.rs:57
-msgid "The server did not respond to the latency test."
-msgstr "O servidor não respondeu ao teste de latência."
-
-#: crates/obscure-app/src/humanize.rs:58
+#: crates/obscure-app/src/humanize.rs:72
 msgid "The subscription could not be read. Check the address."
 msgstr "Não foi possível ler a assinatura. Verifique o endereço."
 
-#: crates/obscure-app/src/humanize.rs:60
+#: crates/obscure-app/src/humanize.rs:74
 msgid "This subscription is in Clash format, which Obscure does not support yet."
 msgstr "Esta assinatura está no formato Clash, que o Obscure ainda não suporta."
 
-#: crates/obscure-app/src/humanize.rs:63
+#: crates/obscure-app/src/humanize.rs:77
 msgid "Tunnel mode is not possible here: the engine is stored on a filesystem that ignores permissions (nosuid)."
 msgstr "O modo túnel não é possível aqui: o motor está em um sistema de arquivos que ignora permissões (nosuid)."
 
-#: crates/obscure-app/src/humanize.rs:65
+#: crates/obscure-app/src/humanize.rs:79
 msgid "Could not get permission for tunnel mode."
 msgstr "Não foi possível obter permissão para o modo túnel."
 
-#: crates/obscure-app/src/humanize.rs:66
+#: crates/obscure-app/src/humanize.rs:80
 msgid "Tunnel mode needs your permission to route all traffic."
 msgstr "O modo túnel precisa da sua permissão para direcionar todo o tráfego."
 
-#: crates/obscure-app/src/humanize.rs:67
+#: crates/obscure-app/src/humanize.rs:82
 msgid "The custom configuration is not valid JSON."
 msgstr "A configuração personalizada não é um JSON válido."
 
-#: crates/obscure-app/src/humanize.rs:77
+#: crates/obscure-app/src/humanize.rs:89
 msgid "No TLS"
 msgstr "Sem TLS"
 
-#: crates/obscure-app/src/import_dialog.rs:60 crates/obscure-app/src/import_dialog.rs:259
+#: crates/obscure-app/src/humanize.rs:94
+msgid "The local port is already in use by another program. Change it in Preferences."
+msgstr "A porta local já está em uso por outro programa. Mude a porta nas Preferências."
+
+#: crates/obscure-app/src/import_dialog.rs:60 crates/obscure-app/src/import_dialog.rs:304
 msgid "No valid link found."
 msgstr "Nenhum link válido encontrado."
 
-#: crates/obscure-app/src/import_dialog.rs:74
+#: crates/obscure-app/src/import_dialog.rs:79
 msgid "Images"
 msgstr "Imagens"
 
-#: crates/obscure-app/src/import_dialog.rs:79
+#: crates/obscure-app/src/import_dialog.rs:84
 msgid "Choose an image with a QR code"
 msgstr "Escolha uma imagem com um QR code"
 
-#: crates/obscure-app/src/import_dialog.rs:125
+#: crates/obscure-app/src/import_dialog.rs:130
 msgid "No QR code was found on the screen. Make sure it is fully visible and try again."
 msgstr "Nenhum QR code encontrado na tela. Confira se ele está totalmente visível e tente de novo."
 
-#: crates/obscure-app/src/import_dialog.rs:252
+#: crates/obscure-app/src/import_dialog.rs:289
 msgid "Subscription address: the servers will be downloaded and kept up to date."
 msgstr "Endereço de assinatura: os servidores serão baixados e mantidos atualizados."
 
-#: crates/obscure-app/src/import_dialog.rs:262
+#: crates/obscure-app/src/import_dialog.rs:295
 msgid "%n server ready to add."
 msgid_plural "%n servers ready to add."
 msgstr[0] "%n servidor pronto para adicionar."
 msgstr[1] "%n servidores prontos para adicionar."
 
-#: crates/obscure-app/src/import_dialog.rs:272
+#: crates/obscure-app/src/import_dialog.rs:309
 msgid "%n link could not be read."
 msgid_plural "%n links could not be read."
 msgstr[0] "%n link não pôde ser lido."
@@ -718,7 +742,7 @@ msgid_plural "%n web addresses will not be added. If they are subscriptions, pas
 msgstr[0] "%n endereço da web não será adicionado. Se for uma assinatura, cole-o sozinho."
 msgstr[1] "%n endereços da web não serão adicionados. Se forem assinaturas, cole um de cada vez."
 
-#: crates/obscure-app/src/import_dialog.rs:295
+#: crates/obscure-app/src/import_dialog.rs:350
 msgid "No QR code was found in that image."
 msgstr "Nenhum QR code encontrado nessa imagem."
 
@@ -726,7 +750,7 @@ msgstr "Nenhum QR code encontrado nessa imagem."
 msgid "Show Obscure"
 msgstr "Mostrar o Obscure"
 
-#: crates/obscure-app/src/ui/log-dialog.blp:5
+#: crates/obscure-app/src/ui/log-dialog.blp:5 crates/obscure-app/src/ui/log-dialog.blp:44
 msgid "Connection Log"
 msgstr "Log da conexão"
 
@@ -754,81 +778,81 @@ msgstr "Servidor"
 msgid "The link of this server is too long for a QR code. Copy it instead."
 msgstr "O link deste servidor é longo demais para um QR code. Copie-o."
 
-#: crates/obscure-app/src/ui/server-dialog.blp:44
+#: crates/obscure-app/src/ui/server-dialog.blp:56
 msgid "Name"
 msgstr "Nome"
 
-#: crates/obscure-app/src/ui/server-dialog.blp:50
+#: crates/obscure-app/src/ui/server-dialog.blp:62
 msgid "Address"
 msgstr "Endereço"
 
-#: crates/obscure-app/src/ui/server-dialog.blp:69
+#: crates/obscure-app/src/ui/server-dialog.blp:82
 msgid "Copy Link"
 msgstr "Copiar link"
 
-#: crates/obscure-app/src/server_dialog.rs:61
+#: crates/obscure-app/src/server_dialog.rs:69
 msgid "Link copied."
 msgstr "Link copiado."
 
-#: crates/obscure-app/src/preferences_dialog.rs:106
+#: crates/obscure-app/src/preferences_dialog.rs:109
 msgid "No system tray was found, so closing the window quits Obscure."
 msgstr "Nenhuma bandeja do sistema foi encontrada, então fechar a janela encerra o Obscure."
 
-#: crates/obscure-app/src/preferences_dialog.rs:109
+#: crates/obscure-app/src/preferences_dialog.rs:112
 msgid "Obscure opens when you log in."
 msgstr "O Obscure abre quando você entra na sessão."
 
-#: crates/obscure-app/src/preferences_dialog.rs:128
+#: crates/obscure-app/src/preferences_dialog.rs:141
 msgid "The system did not allow Obscure to start automatically."
 msgstr "O sistema não permitiu que o Obscure inicie automaticamente."
 
-#: crates/obscure-app/src/preferences_dialog.rs:139
+#: crates/obscure-app/src/preferences_dialog.rs:152
 msgid "Automatic start is not available on this system."
 msgstr "O início automático não está disponível neste sistema."
 
-#: crates/obscure-app/src/preferences_dialog.rs:191
+#: crates/obscure-app/src/preferences_dialog.rs:213
 msgid "Remove rule"
 msgstr "Remover regra"
 
-#: crates/obscure-app/src/preferences_dialog.rs:217
+#: crates/obscure-app/src/preferences_dialog.rs:239
 msgid "New rule"
 msgstr "Nova regra"
 
-#: crates/obscure-app/src/preferences_dialog.rs:218
+#: crates/obscure-app/src/preferences_dialog.rs:240
 msgid "What should match, and where it goes."
 msgstr "O que deve combinar e para onde vai."
 
-#: crates/obscure-app/src/preferences_dialog.rs:222
+#: crates/obscure-app/src/preferences_dialog.rs:244
 msgid "Domain, address or category"
 msgstr "Domínio, endereço ou categoria"
 
-#: crates/obscure-app/src/preferences_dialog.rs:225 crates/obscure-app/src/preferences_dialog.rs:309
+#: crates/obscure-app/src/preferences_dialog.rs:247 crates/obscure-app/src/preferences_dialog.rs:348
 msgid "Through the server"
 msgstr "Pelo servidor"
 
-#: crates/obscure-app/src/preferences_dialog.rs:226 crates/obscure-app/src/preferences_dialog.rs:310
+#: crates/obscure-app/src/preferences_dialog.rs:248 crates/obscure-app/src/preferences_dialog.rs:349
 msgid "Direct"
 msgstr "Direto"
 
-#: crates/obscure-app/src/preferences_dialog.rs:227 crates/obscure-app/src/preferences_dialog.rs:311
+#: crates/obscure-app/src/preferences_dialog.rs:249 crates/obscure-app/src/preferences_dialog.rs:350
 msgid "Block"
 msgstr "Bloquear"
 
-#: crates/obscure-app/src/preferences_dialog.rs:230
+#: crates/obscure-app/src/preferences_dialog.rs:252
 msgid "Send to"
 msgstr "Enviar para"
 
-#: crates/obscure-app/src/preferences_dialog.rs:330
+#: crates/obscure-app/src/preferences_dialog.rs:343
 msgid "The DNS address must start with https://"
 msgstr "O endereço de DNS deve começar com https://"
 
-#: crates/obscure-app/src/subscription_object.rs:50
+#: crates/obscure-app/src/subscription_object.rs:61
 msgid "%n server"
 msgid_plural "%n servers"
 msgstr[0] "%n servidor"
 msgstr[1] "%n servidores"
 
-#: crates/obscure-app/src/subscription_object.rs:58
+#: crates/obscure-app/src/subscription_object.rs:86
 msgid "%a of %b used"
 msgstr "%a de %b usados"
 
@@ -852,7 +876,7 @@ msgstr "acabando"
 msgid "expired on %d"
 msgstr "expirou em %d"
 
-#: crates/obscure-app/src/subscription_object.rs:71
+#: crates/obscure-app/src/subscription_object.rs:119
 msgid "expires %d"
 msgstr "expira em %d"
 
@@ -864,141 +888,116 @@ msgstr "O Obscure mantém sua conexão disponível pela bandeja."
 msgid "Pause"
 msgstr "Pausar"
 
-#: crates/obscure-app/src/ui/connections-dialog.blp:21
+#: crates/obscure-app/src/ui/connections-dialog.blp:23
 msgid "Copy"
 msgstr "Copiar"
 
-#: crates/obscure-app/src/ui/connections-dialog.blp:28
+#: crates/obscure-app/src/ui/connections-dialog.blp:31
 msgid "Clear"
 msgstr "Limpar"
 
-#: crates/obscure-app/src/ui/connections-dialog.blp:45
+#: crates/obscure-app/src/ui/connections-dialog.blp:48
 msgid "Connect to see the traffic as it happens."
 msgstr "Conecte para ver o tráfego acontecendo."
 
-#: crates/obscure-app/src/ui/connections-dialog.blp:56
+#: crates/obscure-app/src/ui/connections-dialog.blp:60
 msgid "→ via server"
 msgstr "→ pelo servidor"
 
-#: crates/obscure-app/src/ui/connections-dialog.blp:65
+#: crates/obscure-app/src/ui/connections-dialog.blp:69
 msgid "→ direct"
 msgstr "→ direto"
 
-#: crates/obscure-app/src/ui/connections-dialog.blp:74
+#: crates/obscure-app/src/ui/connections-dialog.blp:78
 msgid "✕ blocked"
 msgstr "✕ bloqueado"
 
-#: crates/obscure-app/src/connections_dialog.rs:153
+#: crates/obscure-app/src/connections_dialog.rs:212
 msgid "rejected"
 msgstr "rejeitado"
 
-#: crates/obscure-app/src/connections_dialog.rs:154
+#: crates/obscure-app/src/connections_dialog.rs:213
 msgid "blocked"
 msgstr "bloqueado"
 
-#: crates/obscure-app/src/connections_dialog.rs:155
+#: crates/obscure-app/src/connections_dialog.rs:214
 msgid "direct"
 msgstr "direto"
 
-#: crates/obscure-app/src/connections_dialog.rs:156
+#: crates/obscure-app/src/connections_dialog.rs:215
 msgid "via server"
 msgstr "pelo servidor"
 
 #. DNS-over-HTTPS lookups are logged as `[local]`.
-#: crates/obscure-app/src/connections_dialog.rs:158
+#: crates/obscure-app/src/connections_dialog.rs:217
 msgid "DNS lookup"
 msgstr "consulta DNS"
 
-#: crates/obscure-app/src/connections_dialog.rs:222
+#: crates/obscure-app/src/connections_dialog.rs:245
 msgid "%n connection"
 msgid_plural "%n connections"
 msgstr[0] "%n conexão"
 msgstr[1] "%n conexões"
 
-#: crates/obscure-app/src/ui/json-dialog.blp:5
+#: crates/obscure-app/src/ui/json-dialog.blp:5 crates/obscure-app/src/ui/json-dialog.blp:72
 msgid "Engine Configuration"
 msgstr "Configuração do motor"
 
-#: crates/obscure-app/src/ui/json-dialog.blp:21
+#: crates/obscure-app/src/ui/json-dialog.blp:25
 msgid "Validate"
 msgstr "Validar"
 
-#: crates/obscure-app/src/ui/json-dialog.blp:27
-msgid "Use This Configuration"
-msgstr "Usar esta configuração"
-
-#: crates/obscure-app/src/ui/json-dialog.blp:37
-msgid "Back to Automatic"
-msgstr "Voltar ao automático"
-
-#: crates/obscure-app/src/ui/window.blp:48
-msgid "Close"
-msgstr "Fechar"
-
-#: crates/obscure-app/src/ui/json-dialog.blp:38
+#: crates/obscure-app/src/ui/json-dialog.blp:31
 msgid "Discard the custom configuration and let Obscure generate it again"
 msgstr "Descartar a configuração personalizada e deixar o Obscure gerar de novo"
 
-#: crates/obscure-app/src/ui/json-dialog.blp:47
-msgid "Only change this if you know the Xray configuration format. A broken configuration stops connections."
-msgstr "Só mude isto se conhecer o formato de configuração do Xray. Uma configuração quebrada impede as conexões."
+#: crates/obscure-app/src/ui/json-dialog.blp:36
+msgid "Use This Configuration"
+msgstr "Usar esta configuração"
 
-#: crates/obscure-app/src/json_dialog.rs:148
-msgid "Discard your changes?"
-msgstr "Descartar suas alterações?"
-
-#: crates/obscure-app/src/json_dialog.rs:149
-msgid "The configuration you edited was not put to use."
-msgstr "A configuração que você editou não foi posta em uso."
-
-#: crates/obscure-app/src/json_dialog.rs:153
-msgid "Discard"
-msgstr "Descartar"
-
-#: crates/obscure-app/src/json_dialog.rs:71
-msgid "Back to the automatic configuration."
-msgstr "De volta à configuração automática."
-
-#: crates/obscure-app/src/window.rs:414
-msgid "Undo"
-msgstr "Desfazer"
-
-#: crates/obscure-app/src/window.rs:629
-msgid "Data used"
-msgstr "Dados usados"
-
-#: crates/obscure-app/src/json_dialog.rs:97
+#: crates/obscure-app/src/ui/json-dialog.blp:52
 msgid "Select a server first."
 msgstr "Escolha um servidor primeiro."
 
-#: crates/obscure-app/src/json_dialog.rs:124
+#: crates/obscure-app/src/ui/json-dialog.blp:63
+msgid "Only change this if you know the Xray configuration format. A broken configuration stops connections."
+msgstr "Só mude isto se conhecer o formato de configuração do Xray. Uma configuração quebrada impede as conexões."
+
+#: crates/obscure-app/src/json_dialog.rs:156
+msgid "Discard your changes?"
+msgstr "Descartar suas alterações?"
+
+#: crates/obscure-app/src/json_dialog.rs:157
+msgid "The configuration you edited was not put to use."
+msgstr "A configuração que você editou não foi posta em uso."
+
+#: crates/obscure-app/src/json_dialog.rs:158
+msgid "Discard"
+msgstr "Descartar"
+
+#: crates/obscure-app/src/json_dialog.rs:201
 msgid "Not valid JSON: %s"
 msgstr "JSON inválido: %s"
 
-#: crates/obscure-app/src/json_dialog.rs:200
-msgid "The configuration needs an inbound on 127.0.0.1 port %s, the local port in Preferences."
-msgstr "A configuração precisa de um inbound em 127.0.0.1, porta %s, a porta local das Preferências."
-
-#: crates/obscure-app/src/json_dialog.rs:157
-msgid "Configuration accepted by the engine and in use."
-msgstr "Configuração aceita pelo motor e em uso."
-
-#: crates/obscure-app/src/json_dialog.rs:252
-msgid "Configuration accepted by the engine. It will be used when you connect."
-msgstr "Configuração aceita pelo motor. Ela será usada quando você conectar."
-
-#: crates/obscure-app/src/json_dialog.rs:162
+#: crates/obscure-app/src/json_dialog.rs:240
 msgid "Configuration accepted by the engine."
 msgstr "Configuração aceita pelo motor."
 
-#: crates/obscure-app/src/json_dialog.rs:172
-msgid "The engine accepted the configuration but cannot open the tunnel without permission. Connect once in Tunnel mode to grant it."
-msgstr "O motor aceitou a configuração, mas não consegue abrir o túnel sem permissão. Conecte uma vez no modo Túnel para conceder."
-
-#: crates/obscure-app/src/json_dialog.rs:175
+#: crates/obscure-app/src/json_dialog.rs:247
 msgid "The engine rejected it: %s"
 msgstr "O motor rejeitou: %s"
 
-#: crates/obscure-app/src/shortcuts.rs:46
+#: crates/obscure-app/src/json_dialog.rs:260
+msgid "Configuration accepted by the engine and in use."
+msgstr "Configuração aceita pelo motor e em uso."
+
+#: crates/obscure-app/src/json_dialog.rs:262
+msgid "Configuration accepted by the engine. It will be used when you connect."
+msgstr "Configuração aceita pelo motor. Ela será usada quando você conectar."
+
+#: crates/obscure-app/src/shortcuts.rs:87
 msgid "Connect or disconnect Obscure"
 msgstr "Conectar ou desconectar o Obscure"
+
+#~ msgid "The engine accepted the configuration but cannot open the tunnel without permission. Connect once in Tunnel mode to grant it."
+#~ msgstr "O motor aceitou a configuração, mas não consegue abrir o túnel sem permissão. Conecte uma vez no modo Túnel para conceder."
