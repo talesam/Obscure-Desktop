@@ -284,8 +284,11 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = reader.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        // Not `lines()`: it ends at a name that is not UTF-8, and the next
+        // write to the closed pipe would end the core.
+        let mut lines = reader.split(b'\n');
+        while let Ok(Some(line)) = lines.next_segment().await {
+            let line = String::from_utf8_lossy(&line).into_owned();
             if tx.send(CoreEvent::Log(line)).is_err() {
                 break;
             }
@@ -443,10 +446,11 @@ while True: time.sleep(1)'
     const LISTENING_CORE: &str = r#"#!/bin/bash
 if [ "$1" = "--probe" ]; then exit 0; fi
 if [ "$2" = "-test" ]; then exit 0; fi
-exec -a "$0" python3 -c 'import socket,time,signal,sys
+exec -a "$0" python3 -c 'import os,socket,time,signal,sys
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
 def talk(*a):
-    for i in range(1000): print("line", i)
+    os.write(1, b"\xff\n")
+    for i in range(1000): print("line", i, flush=True)
     sys.exit(3)
 signal.signal(signal.SIGUSR1, talk)
 port=int(open(sys.argv[1]).read())
@@ -495,9 +499,10 @@ while True: time.sleep(1)' "$3"
         })
         .await
         .unwrap();
-        assert_eq!(told.len(), 1001);
-        assert_eq!(told[999], CoreEvent::Log("line 999".into()));
-        assert_eq!(told[1000], CoreEvent::Exited("exit code 3".into()));
+        assert_eq!(told.len(), 1002);
+        assert_eq!(told[0], CoreEvent::Log("\u{fffd}".into()));
+        assert_eq!(told[1000], CoreEvent::Log("line 999".into()));
+        assert_eq!(told[1001], CoreEvent::Exited("exit code 3".into()));
     }
 
     #[tokio::test]
