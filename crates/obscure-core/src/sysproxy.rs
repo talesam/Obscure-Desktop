@@ -369,7 +369,7 @@ impl SysProxy {
                 .flatten()?;
         }
         if kde && let Err(e) = kde_write(port).await {
-            if !gnome {
+            if !gnome || kde_session() {
                 return Err(e);
             }
             // GNOME-family settings are applied; KDE apps just miss out.
@@ -577,6 +577,11 @@ fn is_executable(path: &Path) -> bool {
 
 fn kde_available() -> bool {
     kwriteconfig().is_some()
+}
+
+/// `true` in a Plasma session, whose programs follow only `kioslaverc`.
+fn kde_session() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|names| names.split(':').any(|n| n == "KDE"))
 }
 
 /// Reads the current `[Proxy Settings]` keys straight from the file (no

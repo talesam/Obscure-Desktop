@@ -62,6 +62,7 @@ rc='{rc}'
             std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
             std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
             std::env::set_var("GSETTINGS_BACKEND", "memory");
+            std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
             if !gnome {
                 // No schema dirs at all: GNOME support is "absent".
                 std::env::set_var("XDG_DATA_DIRS", dir.path().join("none"));
