@@ -439,8 +439,12 @@ fn parse_url_like(link: &str) -> Result<Parsed> {
         .ok_or_else(|| Error::MalformedLink("missing port".into()))?;
     // `user:pass@host` is split by the url crate; join it back (Shadowsocks).
     let userinfo = match url.password() {
-        Some(pw) => format!("{}:{}", decode(url.username()), decode(pw)),
-        None => decode(url.username()),
+        Some(pw) => format!(
+            "{}:{}",
+            decode_credential(url.username())?,
+            decode_credential(pw)?
+        ),
+        None => decode_credential(url.username())?,
     };
     let query = parse_query(url.query().unwrap_or_default());
     let name = decode(url.fragment().unwrap_or_default());
@@ -507,6 +511,14 @@ pub(crate) fn split_list(s: &str) -> Vec<String> {
 
 fn decode(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+/// Strict: a replacement character would import a wrong password.
+fn decode_credential(s: &str) -> Result<String> {
+    percent_decode_str(s)
+        .decode_utf8()
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_| Error::MalformedLink("credentials are not text".into()))
 }
 
 fn parse_host(host: &str) -> Result<String> {
@@ -1112,7 +1124,7 @@ fn parse_shadowsocks(link: &str) -> Result<Server> {
         p.userinfo.clone()
     } else {
         decode_base64_lenient(&p.userinfo)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .and_then(|b| String::from_utf8(b).ok())
             .ok_or_else(|| {
                 Error::MalformedLink("ss userinfo is neither base64 nor method:password".into())
             })?
@@ -2111,5 +2123,27 @@ mod tests {
                 "{fields}"
             );
         }
+    }
+
+    #[test]
+    fn credentials_must_be_text() {
+        let legacy = STANDARD.encode(b"aes-256-gcm:p\xff@h.example:1");
+        let sip002 = URL_SAFE_NO_PAD.encode(b"aes-256-gcm:p\xff");
+        for link in [
+            "trojan://p%FF@h.example:443".to_owned(),
+            "socks://user:p%FF@h.example:1080".to_owned(),
+            "ss://aes-256-gcm:p%FF@h.example:8388".to_owned(),
+            format!("ss://{sip002}@h.example:8388"),
+            format!("ss://{legacy}"),
+        ] {
+            assert!(
+                matches!(parse_link(&link), Err(Error::MalformedLink(_))),
+                "{link}"
+            );
+        }
+        // A name is only shown, so it is read as far as it goes.
+        let s = parse_link("trojan://p%C3%A9@h.example:443#a%FFb").unwrap();
+        assert!(matches!(&s.auth, Auth::Trojan { password } if password == "pé"));
+        assert_eq!(s.name, "a\u{fffd}b");
     }
 }
