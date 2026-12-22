@@ -106,7 +106,7 @@ async fn only_server_decides_answer() {
             target: RuleTarget::Block,
         },
         RouteRule {
-            pattern: "8.8.8.8".into(),
+            pattern: "gstatic.com".into(),
             target: RuleTarget::Direct,
         },
     ];
@@ -125,7 +125,8 @@ async fn only_server_decides_answer() {
             .await
             .expect("the server answers");
     }
-    assert_eq!(*asked.lock().unwrap(), ["1.1.1.1", "8.8.8.8"]);
+    // The name goes as it is: the server resolves it.
+    assert_eq!(*asked.lock().unwrap(), ["1.1.1.1", "www.gstatic.com"]);
 
     server.stop().await;
     let err = wait_for_answer(&probes, Duration::from_secs(5))

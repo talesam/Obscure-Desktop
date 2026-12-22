@@ -12,7 +12,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::error::{Error, Result};
 
 /// Public TLS servers of separate operators; one of them answering is enough.
-pub const TARGETS: [SocketAddr; 2] = [
+/// The second has a name, for a server without IPv4 or in a network that
+/// blocks public DNS servers.
+pub const TARGETS: [(&str, u16); 2] = [("1.1.1.1", 443), ("www.gstatic.com", 443)];
+
+/// For a tunnel with the user's own configuration: a name would be resolved
+/// on this side of the tunnel.
+pub const TUNNEL_TARGETS: [SocketAddr; 2] = [
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
 ];

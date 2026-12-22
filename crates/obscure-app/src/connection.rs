@@ -15,7 +15,7 @@ use obscure_core::config::{ConfigOptions, PROBE_TAGS, TUN_NAME, build, is_doh_ad
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
-use obscure_core::probe::{TARGETS, local_addresses, wait_for_answer};
+use obscure_core::probe::{TARGETS, TUNNEL_TARGETS, local_addresses, wait_for_answer};
 use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
 use obscure_core::subscription::{Fetched, fetch};
@@ -1525,7 +1525,7 @@ async fn wait_until_usable(setup: &Setup, params: &SessionParams) -> obscure_cor
     match setup.probe_ports {
         Some(ports) => wait_for_answer(&local_addresses(ports), ANSWER_TIMEOUT).await,
         // With the tunnel up, any connection goes through it.
-        None if tunnel => wait_for_answer(&TARGETS, ANSWER_TIMEOUT)
+        None if tunnel => wait_for_answer(&TUNNEL_TARGETS, ANSWER_TIMEOUT)
             .await
             .map_err(|_| Error::StartTimeout("tunnel: no traffic passes".into())),
         None => Ok(()),
