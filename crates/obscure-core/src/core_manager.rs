@@ -549,6 +549,10 @@ impl CoreManager {
         read_version(&next.join("VERSION")).filter(|_| next.join("xray").is_file())
     }
 
+    fn refused_version(&self) -> Option<String> {
+        read_version(&self.dir.join(REFUSED_FILE))
+    }
+
     /// `VERSION` goes first: without it the staged core does not count.
     fn drop_staged(&self) {
         let _ = std::fs::remove_file(self.next_dir().join("VERSION"));
@@ -573,6 +577,7 @@ impl CoreManager {
             return Ok(None);
         };
         let result = match self.latest_release().await {
+            Ok(release) if self.refused_version().as_ref() == Some(&release.version) => Ok(None),
             Ok(release) => self.stage(&release, |_| {}).await,
             Err(e) => Err(e),
         };
@@ -584,15 +589,14 @@ impl CoreManager {
         result
     }
 
-    /// Downloads `release` to the staging directory unless it is there, was
-    /// refused or is no upgrade. The caller holds the lock.
+    /// Downloads `release` to the staging directory unless it is there or is no
+    /// upgrade. The caller holds the lock.
     async fn stage(
         &self,
         release: &Release,
         progress: impl FnMut(Progress),
     ) -> Result<Option<String>> {
         if self.staged_version().as_ref() == Some(&release.version)
-            || read_version(&self.dir.join(REFUSED_FILE)).as_ref() == Some(&release.version)
             || !is_upgrade(&release.version, self.installed_version().as_deref())
         {
             return Ok(None);
@@ -669,8 +673,9 @@ impl CoreManager {
     /// Makes sure the installed core can do tunnel routing, upgrading it to
     /// the newest release (pre-releases included, since the feature is not in
     /// a stable release yet) when it is too old. Returns the version in use and
-    /// whether the binary was replaced. Call it after
-    /// [`CoreManager::ensure_installed`].
+    /// whether the binary was replaced. A version refused before is tried again:
+    /// the refusal may be about another configuration, and the installed core
+    /// cannot serve this one. Call it after [`CoreManager::ensure_installed`].
     ///
     /// # Errors
     ///
@@ -1824,6 +1829,34 @@ mod tests {
             let installed = if ok { newest } else { "v26.3.27" };
             assert_eq!(mgr.installed_version().unwrap(), installed);
         }
+    }
+
+    #[tokio::test]
+    async fn tunnel_tries_a_refused_core_again() {
+        let next = "grep -q custom \"$c\" && exit 23; exit 0";
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.7.11", next).await;
+        std::fs::write(mgr.dir().join("VERSION"), "v26.3.27\n").unwrap();
+        std::fs::write(&config, r#"{"custom":1}"#).unwrap();
+        mgr.prepare_upgrade().await.unwrap();
+        let outcome = mgr.adopt_upgrade(&config).await.unwrap();
+        assert!(matches!(outcome, Some(Adoption::Refused { .. })));
+        std::fs::write(&config, "{}").unwrap();
+        let got = mgr.ensure_tun_capable(&config, |_| {}).await.unwrap();
+        assert_eq!(got, ("v26.7.11".to_owned(), true));
+    }
+
+    #[tokio::test]
+    async fn older_core_never_adopted() {
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.9.8", ACCEPTS).await;
+        assert_eq!(mgr.prepare_upgrade().await.unwrap(), None);
+        assert_eq!(mgr.staged_version(), None);
+        // Staged when it was newer; another copy of the app upgraded since.
+        let next = mgr.next_dir();
+        std::fs::write(next.join("xray"), core_script(ACCEPTS)).unwrap();
+        std::fs::write(next.join("VERSION"), "v26.9.8\n").unwrap();
+        assert_eq!(mgr.adopt_upgrade(&config).await.unwrap(), None);
+        assert_eq!(mgr.staged_version(), None);
+        assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
     }
 
     #[tokio::test]
