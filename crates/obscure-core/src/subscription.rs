@@ -506,4 +506,22 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::ClashYaml));
     }
+
+    #[tokio::test]
+    async fn subscription_without_servers_is_refused() {
+        crate::init_crypto();
+        let client = crate::http_client("Obscure/test");
+        for body in ["", "vless://broken\nhttps://panel.example\n"] {
+            let port = serve_once(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let result = fetch(&client, &format!("http://127.0.0.1:{port}/")).await;
+            assert!(
+                matches!(result, Err(Error::Subscription(_))),
+                "{body:?}: {result:?}"
+            );
+        }
+    }
 }
