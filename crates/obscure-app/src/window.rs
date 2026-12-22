@@ -8,6 +8,7 @@ use obscure_core::sysproxy::env_snippet;
 
 use crate::config::APP_ID;
 use crate::connection::ConnectionManager;
+use crate::humanize::error_message;
 use crate::import_dialog::{ImportDialog, ServersBox};
 use crate::log_dialog::LogDialog;
 use crate::server_dialog::ServerDialog;
@@ -22,6 +23,8 @@ mod imp {
     pub struct ObscureWindow {
         #[template_child]
         pub toolbar_view: TemplateChild<adw::ToolbarView>,
+        #[template_child]
+        pub failure_banner: TemplateChild<adw::Banner>,
         #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
         #[template_child]
@@ -64,6 +67,8 @@ mod imp {
         pub manager: std::cell::OnceCell<ConnectionManager>,
         /// Handlers on the (longer-lived) manager, removed in `dispose`.
         pub manager_handlers: std::cell::RefCell<Vec<glib::SignalHandlerId>>,
+        /// `failure_banner` is about a subscription.
+        pub subscription_failed: std::cell::Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -93,6 +98,11 @@ mod imp {
 
     #[gtk::template_callbacks]
     impl ObscureWindow {
+        #[template_callback]
+        fn on_failure_closed(&self, banner: &adw::Banner) {
+            banner.set_revealed(false);
+        }
+
         #[template_callback]
         fn on_connect_clicked(&self, _button: &gtk::Button) {
             self.obj().manager().toggle();
@@ -287,7 +297,7 @@ impl ObscureWindow {
                             .map(|i| i.size())
                             .unwrap_or(0);
                         if size > MAX_IMPORT_FILE as i64 {
-                            win.toast(&file_too_large_message());
+                            win.show_failure(&file_too_large_message());
                             return;
                         }
                         match file.load_contents_future().await {
@@ -297,7 +307,7 @@ impl ObscureWindow {
                             }
                             Err(e) => {
                                 tracing::warn!("cannot read file: {e}");
-                                win.toast(&gettext("Could not read that file."));
+                                win.show_failure(&gettext("Could not read that file."));
                             }
                         }
                     });
@@ -351,15 +361,18 @@ impl ObscureWindow {
                 #[weak(rename_to = win)]
                 self,
                 move |_dialog: ImportDialog, url: String| {
-                    win.toast(&downloading_subscription_message());
+                    win.subscription_started();
+                    let progress = plain_toast(&downloading_subscription_message());
+                    progress.set_timeout(0);
+                    win.imp().toast_overlay.add_toast(progress.clone());
                     win.manager().add_subscription_url(
                         url,
                         clone!(
                             #[weak]
                             win,
-                            move |result| match result {
-                                Ok(n) => win.toast(&added_message(n)),
-                                Err(e) => win.toast(&crate::humanize::error_message(&e)),
+                            move |result| {
+                                progress.dismiss();
+                                win.subscription_finished(result.map(added_message));
                             }
                         ),
                     );
@@ -390,8 +403,33 @@ impl ObscureWindow {
     }
 
     pub fn toast(&self, text: &str) {
-        let toast = adw::Toast::builder().title(text).use_markup(false).build();
-        self.imp().toast_overlay.add_toast(toast);
+        self.imp().toast_overlay.add_toast(plain_toast(text));
+    }
+
+    /// Shows `text` whole until the person closes it.
+    fn show_failure(&self, text: &str) {
+        let banner = &self.imp().failure_banner;
+        self.imp().subscription_failed.set(false);
+        banner.set_title(text);
+        banner.set_revealed(true);
+        self.announce(text, gtk::AccessibleAnnouncementPriority::Medium);
+    }
+
+    /// The failure of an earlier download no longer matters.
+    fn subscription_started(&self) {
+        if self.imp().subscription_failed.take() {
+            self.imp().failure_banner.set_revealed(false);
+        }
+    }
+
+    fn subscription_finished(&self, result: Result<String, obscure_core::Error>) {
+        match result {
+            Ok(message) => self.toast(&message),
+            Err(e) => {
+                self.show_failure(&error_message(&e));
+                self.imp().subscription_failed.set(true);
+            }
+        }
     }
 
     /// Wires manager properties to widgets.
@@ -459,15 +497,18 @@ impl ObscureWindow {
                 #[weak(rename_to = win)]
                 self,
                 move |m: ConnectionManager| {
-                    if let Some(msg) = m.last_error() {
-                        win.toast(&msg);
+                    // The status line already shows why a connection failed.
+                    if let Some(msg) = m.last_error()
+                        && msg != m.status_text()
+                    {
+                        win.show_failure(&msg);
                     }
                 }
             ),
         );
 
         if let Some(msg) = m.take_startup_warning() {
-            self.toast(&msg);
+            self.show_failure(&msg);
         }
 
         imp.servers_list.bind_model(
@@ -550,14 +591,14 @@ impl ObscureWindow {
             #[weak(rename_to = win)]
             self,
             move |_| {
+                win.subscription_started();
                 win.manager().update_subscription(
                     id.clone(),
                     clone!(
                         #[weak]
                         win,
-                        move |result| match result {
-                            Ok(n) => win.toast(&subscription_updated_message(n)),
-                            Err(e) => win.toast(&crate::humanize::error_message(&e)),
+                        move |result| {
+                            win.subscription_finished(result.map(subscription_updated_message));
                         }
                     ),
                 );
@@ -752,6 +793,10 @@ impl ObscureWindow {
         );
         dialog.present(Some(self));
     }
+}
+
+fn plain_toast(text: &str) -> adw::Toast {
+    adw::Toast::builder().title(text).use_markup(false).build()
 }
 
 /// Toast text after an import. Kept out of macros so xgettext sees it.

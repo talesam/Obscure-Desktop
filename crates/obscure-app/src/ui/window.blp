@@ -27,6 +27,13 @@ template $ObscureWindow: Adw.ApplicationWindow {
       }
     }
 
+    [top]
+    Adw.Banner failure_banner {
+      use-markup: false;
+      button-label: _("Close");
+      button-clicked => $on_failure_closed() swapped;
+    }
+
     content: Adw.ToastOverlay toast_overlay {
       Stack stack {
         transition-type: crossfade;
