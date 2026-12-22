@@ -12,7 +12,7 @@ use crate::humanize::error_message;
 use crate::import_dialog::{ImportDialog, ServersBox};
 use crate::log_dialog::LogDialog;
 use crate::server_dialog::ServerDialog;
-use crate::server_object::ServerObject;
+use crate::server_object::{LATENCY_FAILED, ServerObject};
 use crate::subscription_object::SubscriptionObject;
 
 mod imp {
@@ -459,6 +459,19 @@ impl ObscureWindow {
         m.bind_property("status_text", &*imp.status_label, "label")
             .sync_create()
             .build();
+        let spoken = std::cell::RefCell::new(m.status_text());
+        let status_handler = m.connect_status_text_notify(clone!(
+            #[weak(rename_to = win)]
+            self,
+            move |m| {
+                // The progress of a download would speak without end.
+                let status = m.status_text();
+                if !m.progress_visible() && spoken.replace(status.clone()) != status {
+                    win.announce(&status, gtk::AccessibleAnnouncementPriority::Medium);
+                }
+            }
+        ));
+        imp.manager_handlers.borrow_mut().push(status_handler);
         m.bind_property("traffic_text", &*imp.traffic_label, "label")
             .sync_create()
             .build();
@@ -599,6 +612,7 @@ impl ObscureWindow {
         sub.bind_property("has_quota", &bar, "visible")
             .sync_create()
             .build();
+        name_after(&bar, gettext("Data used"), sub);
         row.add_suffix(&bar);
 
         let spinner = adw::Spinner::new();
@@ -617,6 +631,7 @@ impl ObscureWindow {
             .invert_boolean()
             .sync_create()
             .build();
+        name_after(&update, gettext("Update now"), sub);
         let id = sub.id();
         update.connect_clicked(clone!(
             #[weak(rename_to = win)]
@@ -643,6 +658,7 @@ impl ObscureWindow {
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .build();
+        name_after(&remove, gettext("Remove subscription"), sub);
         remove.connect_clicked(clone!(
             #[weak(rename_to = win)]
             self,
@@ -766,6 +782,11 @@ impl ObscureWindow {
             move |s: &ServerObject| match ServerObject::latency_badge(s.latency_ms()) {
                 Some((text, class)) => {
                     latency.set_label(&text);
+                    let failure = (s.latency_ms() == LATENCY_FAILED).then(no_answer_message);
+                    latency.set_tooltip_text(failure.as_deref());
+                    latency.update_property(&[gtk::accessible::Property::Label(
+                        failure.as_deref().unwrap_or(&text),
+                    )]);
                     for c in ["success", "warning", "error", "dim-label"] {
                         latency.remove_css_class(c);
                     }
@@ -785,6 +806,21 @@ impl ObscureWindow {
             .sync_create()
             .build();
         row.add_suffix(&check);
+        let update_selected = clone!(
+            #[weak]
+            row,
+            move |s: &ServerObject| {
+                row.upcast_ref::<gtk::ListBoxRow>()
+                    .update_state(&[gtk::accessible::State::Selected(Some(s.selected()))]);
+            }
+        );
+        server.connect_selected_notify(update_selected.clone());
+        // The list clears the state of a row it takes in.
+        row.connect_map(clone!(
+            #[weak]
+            server,
+            move |_| update_selected(&server)
+        ));
 
         let details = gtk::Button::builder()
             .icon_name("view-more-symbolic")
@@ -792,6 +828,7 @@ impl ObscureWindow {
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .build();
+        name_after(&details, gettext("Server details"), server);
         let id = server.id();
         details.connect_clicked(clone!(
             #[weak(rename_to = win)]
@@ -833,6 +870,24 @@ fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     } else {
         widget.remove_css_class(class);
     }
+}
+
+/// Names `widget` for assistive technology after `what` it does and the item
+/// of its row.
+fn name_after(widget: &impl IsA<gtk::Accessible>, what: String, item: &impl IsA<glib::Object>) {
+    let widget = widget.as_ref().downgrade();
+    let update = move |item: &glib::Object| {
+        if let Some(widget) = widget.upgrade() {
+            let name = format!("{what}: {}", item.property::<String>("name"));
+            widget.update_property(&[gtk::accessible::Property::Label(&name)]);
+        }
+    };
+    update(item.upcast_ref());
+    item.connect_notify_local(Some("name"), move |item, _| update(item.upcast_ref()));
+}
+
+fn no_answer_message() -> String {
+    gettext("The server did not respond to the latency test.")
 }
 
 fn plain_toast(text: &str) -> adw::Toast {
