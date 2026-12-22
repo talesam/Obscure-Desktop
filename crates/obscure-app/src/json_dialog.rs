@@ -165,16 +165,9 @@ impl JsonDialog {
                         }
                     }
                     Ok(Err(e)) => {
-                        // Tunnel configs fail -test without capabilities; say so.
-                        let detail = e.to_string();
-                        let msg = if detail.contains("operation not permitted") {
-                            gettext(
-                                "The engine accepted the configuration but cannot open the tunnel without permission. Connect once in Tunnel mode to grant it.",
-                            )
-                        } else {
-                            gettext("The engine rejected it: %s").replace("%s", &detail)
-                        };
-                        dialog.show_result(&msg, !detail.contains("operation not permitted"));
+                        let msg =
+                            gettext("The engine rejected it: %s").replace("%s", &e.to_string());
+                        dialog.show_result(&msg, true);
                     }
                     Err(_) => {}
                 }
