@@ -129,7 +129,8 @@ mod tests {
             .await
             .unwrap();
         assert!(ms < 1000);
-        drop(listener);
+        // Held without listening, so no other test gets it.
+        let ([port], _held) = free_ports().unwrap();
         let err = tcp_ping("127.0.0.1", port, Duration::from_millis(500))
             .await
             .unwrap_err();
