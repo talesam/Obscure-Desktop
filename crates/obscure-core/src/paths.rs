@@ -190,6 +190,31 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `false` in the caller's own process, after running the test named `test` in
+/// a child with umask 022, where this returns `true`. The umask is shared by
+/// every thread, so a test cannot change its own.
+#[cfg(test)]
+pub(crate) fn under_umask_022(test: &str) -> bool {
+    const CHILD: &str = "OBSCURE_UMASK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new("sh")
+        .args(["-c", "umask 022; exec \"$0\" --exact \"$1\""])
+        .arg(std::env::current_exe().expect("test binary"))
+        .arg(test)
+        .env(CHILD, "1")
+        .output()
+        .expect("sh");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{test} under umask 022: {text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +230,9 @@ mod tests {
 
     #[test]
     fn write_private_is_0600_even_over_a_stale_temp_file() {
+        if !under_umask_022("paths::tests::write_private_is_0600_even_over_a_stale_temp_file") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub/p.json");
         // A world-readable leftover with the old fixed temp name must not

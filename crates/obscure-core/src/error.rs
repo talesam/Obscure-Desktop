@@ -27,6 +27,10 @@ pub enum Error {
         expected: String,
         actual: String,
     },
+    #[error("no SHA-256 published for {0}")]
+    MalformedDigest(String),
+    #[error("{file} is larger than {max} bytes")]
+    TooLarge { file: String, max: u64 },
     #[error("archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("Xray core is not installed")]

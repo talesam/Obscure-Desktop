@@ -13,7 +13,10 @@ pub fn error_message(err: &Error) -> String {
         Error::Http(e) if e.is_connect() => {
             gettext("Could not reach the internet to download the connection engine.")
         }
-        Error::Http(_) | Error::NoAssetForArch(_) => {
+        Error::Http(_)
+        | Error::NoAssetForArch(_)
+        | Error::MalformedDigest(_)
+        | Error::TooLarge { .. } => {
             gettext("Could not download the connection engine. Try again later.")
         }
         Error::Checksum { .. } => gettext(

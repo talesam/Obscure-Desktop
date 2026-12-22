@@ -1,7 +1,7 @@
 //! Downloads, verifies and updates the Xray-core binary and geo files.
 //! See docs/PLANO.md §3.3.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -21,6 +21,9 @@ const GEO_STAMP: &str = "geo-updated";
 const GEO_RETRY_STAMP: &str = "geo-retry";
 /// After a failed geo update, wait this long before trying again.
 pub const GEO_RETRY_INTERVAL: Duration = Duration::from_secs(3600);
+/// Largest release archive and geo file accepted; both are below 30 MB today.
+const MAX_ARCHIVE_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_GEO_SIZE: u64 = 128 * 1024 * 1024;
 /// Files a core installation consists of (besides `VERSION`).
 const CORE_FILES: [&str; 3] = ["xray", "geoip.dat", "geosite.dat"];
 /// Minimum time between two download progress reports.
@@ -307,72 +310,51 @@ impl CoreManager {
     /// The archive is streamed to a uniquely named temporary file, verified,
     /// and then every file is extracted and synced to disk before any of
     /// them replaces the installed one; `VERSION` is written last,
-    /// atomically. Temporary files are removed on every failure path.
+    /// atomically. Geo files already present are kept: they are refreshed
+    /// daily and newer than those of the archive. Temporary files are removed
+    /// on every failure path.
     ///
     /// # Errors
     ///
     /// On a failed download, a missing or different digest, a broken archive or a
     /// failed write. The previous installation stays in place.
-    pub async fn install(
+    pub async fn install(&self, release: &Release, progress: impl FnMut(Progress)) -> Result<()> {
+        let missing: Vec<&'static str> = CORE_FILES
+            .into_iter()
+            .filter(|f| !GEO_FILES.contains(f) || !self.dir.join(f).is_file())
+            .collect();
+        self.fetch(release, &self.dir, missing, progress).await
+    }
+
+    /// Downloads and verifies `release` and puts `files` of it, then
+    /// `VERSION`, in `dir`.
+    async fn fetch(
         &self,
         release: &Release,
+        dir: &Path,
+        files: Vec<&'static str>,
         mut progress: impl FnMut(Progress),
     ) -> Result<()> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
-        remove_legacy_temps(&self.dir);
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        remove_legacy_temps(dir);
 
         // Digest first: small, and lets us fail early if malformed.
-        let dgst = self
-            .client
-            .get(&release.dgst_url)
-            .timeout(self.api_timeout)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        let expected = parse_sha256(&dgst)
-            .ok_or_else(|| Error::MalformedLink("no SHA2-256 line in .dgst".into()))?;
+        let dgst = self.small_text(&release.dgst_url).await?;
+        let expected =
+            parse_sha256(&dgst).ok_or_else(|| Error::MalformedDigest(release.version.clone()))?;
 
-        // Stream the archive to disk while hashing.
-        let resp = self
-            .client
-            .get(&release.zip_url)
-            .send()
-            .await?
-            .error_for_status()?;
-        let total = resp.content_length();
-        let mut received = 0u64;
-        progress(Progress::Downloading { received, total });
         // Removed when `zip` is dropped: on error, cancellation or success.
-        let (zip, file) = TempFile::create(&self.dir, "download.zip.part", 0o600)?;
-        let mut out =
-            tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(file));
-        let mut hasher = Sha256::new();
-        let mut stream = resp.bytes_stream();
-        let mut last_report = std::time::Instant::now();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            hasher.update(&chunk);
-            out.write_all(&chunk)
-                .await
-                .map_err(|e| Error::io(zip.path(), e))?;
-            received += chunk.len() as u64;
-            if last_report.elapsed() >= PROGRESS_INTERVAL {
-                last_report = std::time::Instant::now();
-                progress(Progress::Downloading { received, total });
-            }
-        }
-        progress(Progress::Downloading { received, total });
-        out.flush().await.map_err(|e| Error::io(zip.path(), e))?;
-        let file = out.into_inner();
-        file.sync_all()
-            .await
-            .map_err(|e| Error::io(zip.path(), e))?;
-        drop(file);
-
+        let (zip, file) = TempFile::create(dir, "download.zip.part", 0o600)?;
+        let actual = self
+            .download(
+                &release.zip_url,
+                MAX_ARCHIVE_SIZE,
+                &zip,
+                file,
+                |received, total| progress(Progress::Downloading { received, total }),
+            )
+            .await?;
         progress(Progress::Verifying);
-        let actual = hex::encode(hasher.finalize());
         if actual != expected {
             return Err(Error::Checksum {
                 file: release.zip_url.clone(),
@@ -382,27 +364,89 @@ impl CoreManager {
         }
 
         progress(Progress::Extracting);
-        let dir = self.dir.clone();
+        let target = dir.to_path_buf();
         let zip_for_extract = zip.path().to_path_buf();
-        tokio::task::spawn_blocking(move || extract(&zip_for_extract, &dir))
-            .await
-            .map_err(|e| Error::io(zip.path(), std::io::Error::other(e)))??;
+        tokio::task::spawn_blocking(move || {
+            extract(&zip_for_extract, &target, &files, MAX_ENTRY_SIZE)
+        })
+        .await
+        .map_err(|e| Error::io(zip.path(), std::io::Error::other(e)))??;
         drop(zip);
 
         // Last: only a complete installation gets a version.
-        let version_file = self.dir.join("VERSION");
-        crate::paths::write_private(&version_file, format!("{}\n", release.version).as_bytes())?;
+        crate::paths::write_private(
+            &dir.join("VERSION"),
+            format!("{}\n", release.version).as_bytes(),
+        )?;
 
         // Exec of a just-written binary can fail with ETXTBSY for a moment
         // if another thread forked while the write descriptor was open (the
         // child holds it until its own exec). Wait it out here so whoever
         // spawns the core next does not trip over it.
-        wait_until_executable(&self.xray_path()).await;
+        wait_until_executable(&dir.join("xray")).await;
 
         progress(Progress::Done {
             version: release.version.clone(),
         });
         Ok(())
+    }
+
+    async fn small_text(&self, url: &str) -> Result<String> {
+        Ok(self
+            .client
+            .get(url)
+            .timeout(self.api_timeout)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?)
+    }
+
+    /// Streams `url` into `file`, the open descriptor of `tmp`, synced, and
+    /// returns its SHA-256. `progress` gets the bytes so far and the total.
+    async fn download(
+        &self,
+        url: &str,
+        max: u64,
+        tmp: &TempFile,
+        file: std::fs::File,
+        mut progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<String> {
+        let resp = self.client.get(url).send().await?.error_for_status()?;
+        let total = resp.content_length();
+        let mut received = 0u64;
+        progress(received, total);
+        let mut out =
+            tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(file));
+        let mut hasher = Sha256::new();
+        let mut stream = resp.bytes_stream();
+        let mut last_report = std::time::Instant::now();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            received += chunk.len() as u64;
+            if received > max {
+                return Err(Error::TooLarge {
+                    file: url.to_owned(),
+                    max,
+                });
+            }
+            hasher.update(&chunk);
+            out.write_all(&chunk)
+                .await
+                .map_err(|e| Error::io(tmp.path(), e))?;
+            if last_report.elapsed() >= PROGRESS_INTERVAL {
+                last_report = std::time::Instant::now();
+                progress(received, total);
+            }
+        }
+        progress(received, total);
+        out.flush().await.map_err(|e| Error::io(tmp.path(), e))?;
+        out.into_inner()
+            .sync_all()
+            .await
+            .map_err(|e| Error::io(tmp.path(), e))?;
+        Ok(hex::encode(hasher.finalize()))
     }
 
     /// `true` if the release list was not consulted in the last day.
@@ -538,26 +582,14 @@ impl CoreManager {
     async fn update_geo_from(&self, base: &str) -> Result<()> {
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
         for name in GEO_FILES {
-            let sum = self
-                .client
-                .get(format!("{base}/{name}.sha256sum"))
-                .timeout(self.api_timeout)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
+            let sum = self.small_text(&format!("{base}/{name}.sha256sum")).await?;
             let expected = parse_sha256sum_line(&sum)
-                .ok_or_else(|| Error::Subscription(format!("malformed {name}.sha256sum")))?;
-            let bytes = self
-                .client
-                .get(format!("{base}/{name}"))
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
+                .ok_or_else(|| Error::MalformedDigest(name.to_owned()))?;
+            let (tmp, file) = TempFile::create(&self.dir, name, 0o644)?;
+            let url = format!("{base}/{name}");
+            let actual = self
+                .download(&url, MAX_GEO_SIZE, &tmp, file, |_, _| {})
                 .await?;
-            let actual = hex::encode(Sha256::digest(&bytes));
             if actual != expected {
                 return Err(Error::Checksum {
                     file: name.to_owned(),
@@ -565,10 +597,8 @@ impl CoreManager {
                     actual,
                 });
             }
-            let dir = self.dir.clone();
-            tokio::task::spawn_blocking(move || replace_file(&dir, name, &bytes, 0o644))
-                .await
-                .map_err(|e| Error::io(name, std::io::Error::other(e)))??;
+            tmp.persist(&self.dir.join(name))?;
+            sync_dir(&self.dir);
         }
         let stamp = self.dir.join(GEO_STAMP);
         std::fs::write(&stamp, b"").map_err(|e| Error::io(&stamp, e))?;
@@ -649,19 +679,6 @@ fn sync_dir(dir: &Path) {
     }
 }
 
-/// Atomically replaces `dir/name` with `contents` (written, synced, then
-/// renamed).
-fn replace_file(dir: &Path, name: &str, contents: &[u8], mode: u32) -> Result<()> {
-    let (tmp, mut file) = TempFile::create(dir, name, mode)?;
-    file.write_all(contents)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| Error::io(tmp.path(), e))?;
-    drop(file);
-    tmp.persist(&dir.join(name))?;
-    sync_dir(dir);
-    Ok(())
-}
-
 /// Removes temporary files left by older versions (fixed names) or by a
 /// crashed install of this one. Only our own naming patterns are touched.
 fn remove_legacy_temps(dir: &Path) {
@@ -731,48 +748,34 @@ async fn wait_until_executable(xray: &Path) {
 /// below 20 MB; anything far larger is not a real release.
 const MAX_ENTRY_SIZE: u64 = 512 * 1024 * 1024;
 
-/// Extracts `xray`, `geoip.dat` and `geosite.dat` from the archive into
-/// `dir`. Every file is first written to a temporary file and synced; only
-/// when all three are on disk are they renamed into place, so a missing or
-/// broken entry leaves the previous installation untouched. Only these
-/// exact names are read, so other entries (`../x`, absolute paths) are
-/// never written anywhere.
-fn extract(zip_path: &Path, dir: &Path) -> Result<()> {
-    extract_limited(zip_path, dir, MAX_ENTRY_SIZE)
-}
-
-fn extract_limited(zip_path: &Path, dir: &Path, max_entry: u64) -> Result<()> {
+/// Extracts `files` from the archive into `dir`. Every file is first written
+/// to a temporary file and synced; only when all are on disk are they renamed
+/// into place, so a missing or broken entry leaves the previous installation
+/// untouched. Only these exact names are read, so other entries (`../x`,
+/// absolute paths) are never written anywhere.
+fn extract(zip_path: &Path, dir: &Path, files: &[&'static str], max_entry: u64) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let file = std::fs::File::open(zip_path).map_err(|e| Error::io(zip_path, e))?;
     let mut archive = zip::ZipArchive::new(file)?;
-    let mut staged = Vec::with_capacity(CORE_FILES.len());
-    for name in CORE_FILES {
+    let mut staged = Vec::with_capacity(files.len());
+    for name in files {
         let entry = archive.by_name(name)?;
-        let too_big = || {
-            Error::io(
-                dir.join(name),
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("archive entry {name} is larger than {max_entry} bytes"),
-                ),
-            )
-        };
-        if entry.size() > max_entry {
-            return Err(too_big());
-        }
-        let mode = if name == "xray" { 0o755 } else { 0o644 };
+        let mode = if *name == "xray" { 0o755 } else { 0o644 };
         let (tmp, out) = TempFile::create(dir, name, mode)?;
         let mut writer = std::io::BufWriter::new(out);
         // The declared size may lie: cap what is actually decompressed.
         let copied = std::io::copy(&mut entry.take(max_entry + 1), &mut writer)
             .map_err(|e| Error::io(tmp.path(), e))?;
         if copied > max_entry {
-            return Err(too_big());
+            return Err(Error::TooLarge {
+                file: (*name).to_owned(),
+                max: max_entry,
+            });
         }
         let out = writer
             .into_inner()
             .map_err(|e| Error::io(tmp.path(), e.into_error()))?;
-        if name == "xray" {
+        if *name == "xray" {
             // Explicit, so a restrictive umask cannot drop the exec bit.
             out.set_permissions(std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| Error::io(tmp.path(), e))?;
@@ -805,6 +808,7 @@ pub fn parse_sha256(dgst: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     #[test]
     fn parses_dgst() {
@@ -951,6 +955,15 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    fn make_older(path: &Path, age: Duration) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - age))
+            .unwrap();
+    }
+
     #[test]
     fn asset_for_this_machine() {
         let name = asset_name().unwrap();
@@ -978,7 +991,7 @@ mod tests {
         }
         let core = dir.path().join("core");
         std::fs::create_dir_all(&core).unwrap();
-        extract(&zip_path, &core).unwrap();
+        extract(&zip_path, &core, &CORE_FILES, MAX_ENTRY_SIZE).unwrap();
         let mgr = CoreManager::new(core.clone(), "test");
         assert!(mgr.is_installed());
         assert_eq!(mgr.installed_version(), None);
@@ -1143,6 +1156,10 @@ mod tests {
             temp_leftovers(&core)
         );
         assert!(!core.join("LICENSE").exists());
+        // Geo files already there are the daily ones, newer than the archive's.
+        std::fs::write(core.join("geoip.dat"), b"daily").unwrap();
+        mgr.install(&release, |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(core.join("geoip.dat")).unwrap(), b"daily");
         assert!(seen.contains(&Progress::Downloading {
             received: zip.len() as u64,
             total: Some(zip.len() as u64)
@@ -1163,13 +1180,17 @@ mod tests {
     #[tokio::test]
     async fn failed_installs_keep_the_old_core_and_clean_up() {
         let good = release_zip();
-        let partial = make_zip(&[("xray", b"#!/bin/sh\n"), ("geoip.dat", b"new-ip")]);
+        let partial = make_zip(&[("geoip.dat", b"new-ip"), ("geosite.dat", b"new-site")]);
+        let half = make_zip(&[("xray", b"#!/bin/sh\n"), ("geoip.dat", b"new-ip")]);
         let base = file_server(vec![
             ("/bad-dgst", dgst_for(b"something else")),
             ("/good-dgst", dgst_for(&good)),
             ("/good", good),
             ("/partial-dgst", dgst_for(&partial)),
             ("/partial", partial),
+            ("/half-dgst", dgst_for(&half)),
+            ("/half", half),
+            ("/no-dgst", b"MD5= 00\n".to_vec()),
         ])
         .await;
         let dir = tempfile::tempdir().unwrap();
@@ -1184,9 +1205,17 @@ mod tests {
         // Checksum mismatch.
         let err = mgr.install(&rel("good", "bad-dgst"), |_| {}).await;
         assert!(matches!(err, Err(Error::Checksum { .. })), "{err:?}");
-        // Archive without geosite.dat: nothing is replaced, not even xray.
+        let err = mgr.install(&rel("good", "no-dgst"), |_| {}).await;
+        assert!(matches!(err, Err(Error::MalformedDigest(_))), "{err:?}");
+        // Archive without xray.
         let err = mgr.install(&rel("partial", "partial-dgst"), |_| {}).await;
         assert!(matches!(err, Err(Error::Zip(_))), "{err:?}");
+        // Archive without a geo file that is not installed either: nothing is
+        // replaced, not even xray.
+        std::fs::remove_file(dir.path().join("geosite.dat")).unwrap();
+        let err = mgr.install(&rel("half", "half-dgst"), |_| {}).await;
+        assert!(matches!(err, Err(Error::Zip(_))), "{err:?}");
+        std::fs::write(dir.path().join("geosite.dat"), b"x").unwrap();
         // Download fails halfway (500).
         assert!(
             mgr.install(&rel("missing", "good-dgst"), |_| {})
@@ -1223,7 +1252,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        extract(&zip_path, &core).unwrap();
+        extract(&zip_path, &core, &CORE_FILES, MAX_ENTRY_SIZE).unwrap();
         assert!(!dir.path().join("a/evil").exists());
         assert!(!dir.path().join("evil2").exists());
         assert!(!dir.path().join("a/evil3").exists());
@@ -1249,18 +1278,17 @@ mod tests {
         .unwrap();
         let core = dir.path().join("core");
         std::fs::create_dir_all(&core).unwrap();
-        let err = extract_limited(&zip_path, &core, 1024).unwrap_err();
-        assert!(err.to_string().contains("larger"), "{err}");
+        let err = extract(&zip_path, &core, &CORE_FILES, 1024).unwrap_err();
+        assert!(matches!(err, Error::TooLarge { max: 1024, .. }), "{err}");
         assert!(!core.join("xray").exists(), "nothing replaced");
         assert!(temp_leftovers(&core).is_empty());
         // Corrupt archive: clean error, no panic.
         std::fs::write(&zip_path, b"PK\x03\x04garbage").unwrap();
-        assert!(extract(&zip_path, &core).is_err());
+        assert!(extract(&zip_path, &core, &CORE_FILES, MAX_ENTRY_SIZE).is_err());
     }
 
     #[tokio::test]
     async fn geo_failure_backs_off_and_success_clears_it() {
-        use std::fs::FileTimes;
         let dir = tempfile::tempdir().unwrap();
         let broken = file_server(vec![]).await;
         let mgr = CoreManager::new(dir.path().to_path_buf(), "test")
@@ -1272,13 +1300,7 @@ mod tests {
 
         // An hour later it is due again.
         let retry = dir.path().join(GEO_RETRY_STAMP);
-        let old = SystemTime::now() - GEO_RETRY_INTERVAL - Duration::from_secs(5);
-        std::fs::File::options()
-            .write(true)
-            .open(&retry)
-            .unwrap()
-            .set_times(FileTimes::new().set_modified(old))
-            .unwrap();
+        make_older(&retry, GEO_RETRY_INTERVAL + Duration::from_secs(5));
         assert!(mgr.geo_needs_update());
 
         let ip = b"geoip-bytes".to_vec();
@@ -1303,18 +1325,8 @@ mod tests {
 
     #[test]
     fn stale_temp_files_are_removed_fresh_foreign_ones_kept() {
-        use std::fs::FileTimes;
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        let old = SystemTime::now() - STALE_TEMP_AGE - Duration::from_secs(60);
-        let age = |p: &Path| {
-            std::fs::File::options()
-                .write(true)
-                .open(p)
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(old))
-                .unwrap();
-        };
         for n in [
             "download.zip.part",
             "geosite.dat.tmp",
@@ -1324,8 +1336,9 @@ mod tests {
         ] {
             std::fs::write(d.join(n), b"").unwrap();
         }
-        age(&d.join(".xray.4000000.1.tmp"));
-        age(&d.join(".other.4000000.1.tmp"));
+        let old = STALE_TEMP_AGE + Duration::from_secs(60);
+        make_older(&d.join(".xray.4000000.1.tmp"), old);
+        make_older(&d.join(".other.4000000.1.tmp"), old);
         remove_legacy_temps(d);
         let mut left = temp_leftovers(d);
         left.sort();
@@ -1335,5 +1348,37 @@ mod tests {
             left,
             vec![".geoip.dat.4000001.0.tmp", ".other.4000000.1.tmp"]
         );
+    }
+
+    #[tokio::test]
+    async fn altered_geo_file_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_installed_core(dir.path(), "v1.0.0");
+        let sum = hex::encode(Sha256::digest(b"published")).into_bytes();
+        let base = file_server(vec![
+            ("/geoip.dat.sha256sum", sum),
+            ("/geoip.dat", b"altered".to_vec()),
+        ])
+        .await;
+        let mgr = CoreManager::new(dir.path().to_path_buf(), "test").with_geo_base(&base);
+        let err = mgr.update_geo().await;
+        assert!(matches!(err, Err(Error::Checksum { .. })), "{err:?}");
+        assert_eq!(std::fs::read(dir.path().join("geoip.dat")).unwrap(), b"x");
+        assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_stops_at_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = file_server(vec![("/f", vec![7; 1000])]).await;
+        let mgr = CoreManager::new(dir.path().to_path_buf(), "test");
+        for (max, ok) in [(1000, true), (999, false)] {
+            let (tmp, file) = TempFile::create(dir.path(), "f", 0o600).unwrap();
+            let got = mgr
+                .download(&format!("{base}/f"), max, &tmp, file, |_, _| {})
+                .await;
+            assert_eq!(got.is_ok(), ok, "{got:?}");
+            assert!(ok || matches!(got, Err(Error::TooLarge { max: 999, .. })));
+        }
     }
 }
