@@ -556,8 +556,11 @@ fn decode(s: &str) -> String {
 fn decode_credential(s: &str) -> Result<String> {
     percent_decode_str(s)
         .decode_utf8()
+        .ok()
+        // Left by a lenient reading of the text around the link.
+        .filter(|text| !text.contains(char::REPLACEMENT_CHARACTER))
         .map(std::borrow::Cow::into_owned)
-        .map_err(|_| Error::MalformedLink("credentials are not text".into()))
+        .ok_or_else(|| Error::MalformedLink("credentials are not text".into()))
 }
 
 /// The form sent in DNS queries and TLS: an internationalized name in
@@ -1181,7 +1184,9 @@ fn parse_shadowsocks(link: &str) -> Result<Server> {
         let p = parse_url_like(&format!("ss://{endpoint}{separator}{query}#{frag}"))?;
         return shadowsocks_server(&p, userinfo);
     }
-    let p = parse_url_like(link)?;
+    // Standard base64 has slashes, which would end the host of a URL.
+    let (credentials, rest) = body.split_at(body.find('@').unwrap_or_default());
+    let p = parse_url_like(&format!("ss://{}{rest}", credentials.replace('/', "%2F")))?;
     // SIP002: userinfo is base64url(method:password) or plain method:password (2022).
     let userinfo = if p.userinfo.contains(':') {
         p.userinfo.clone()
@@ -2217,6 +2222,7 @@ mod tests {
             "ss://aes-256-gcm:p%FF@h.example:8388".to_owned(),
             format!("ss://{sip002}@h.example:8388"),
             format!("ss://{legacy}"),
+            "trojan://p\u{fffd}@h.example:443".to_owned(),
         ] {
             assert!(
                 matches!(parse_link(&link), Err(Error::MalformedLink(_))),
@@ -2227,6 +2233,18 @@ mod tests {
         let s = parse_link("trojan://p%C3%A9@h.example:443#a%FFb").unwrap();
         assert!(matches!(&s.auth, Auth::Trojan { password } if password == "pé"));
         assert_eq!(s.name, "a\u{fffd}b");
+    }
+
+    #[test]
+    fn slash_in_shadowsocks_credentials() {
+        let encoded = STANDARD.encode("aes-256-gcm:p??w");
+        assert!(encoded.contains('/'), "{encoded}");
+        for credentials in [encoded.as_str(), "aes-256-gcm:p%3F%3Fw"] {
+            let s = parse_link(&format!("ss://{credentials}@h.example:8388/?a=b/c@d#N@/")).unwrap();
+            assert!(matches!(&s.auth, Auth::Shadowsocks { password, .. } if password == "p??w"));
+            assert_eq!((s.address.as_str(), s.port), ("h.example", 8388));
+            assert_eq!(s.name, "N@/");
+        }
     }
 
     #[test]
