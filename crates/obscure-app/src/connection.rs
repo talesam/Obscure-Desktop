@@ -1387,7 +1387,10 @@ async fn setup_with_patience(
     let mut policy = RestartPolicy::default();
     loop {
         let result = setup_session(params, manager, supervisor, ui).await;
-        let offline = matches!(result, Err(Error::NoAnswer | Error::Http(_)));
+        let offline = matches!(
+            result,
+            Err(Error::NoAnswer | Error::Http(_) | Error::GeoMissing { .. })
+        );
         if !(params.at_login && offline) {
             return result;
         }

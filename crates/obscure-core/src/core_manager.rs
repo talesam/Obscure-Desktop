@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
-use crate::supervisor::{Supervisor, write_config};
+use crate::supervisor::Supervisor;
 
 const RELEASES_API: &str = "https://api.github.com/repos/XTLS/Xray-core/releases";
 const GEO_BASE: &str = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download";
@@ -42,6 +42,9 @@ const NEXT_DIR: &str = "next";
 /// Version of the last core that refused a configuration the installed one
 /// accepts.
 const REFUSED_FILE: &str = "refused";
+/// Longest test of a new core: reading it and the geo files from a cold, slow
+/// disk takes seconds, and a core that hangs must not block connecting.
+const TEST_LIMIT: Duration = Duration::from_secs(20);
 /// The core release list is consulted at most once per this interval.
 pub const CORE_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// Connection setup limit for every request: networks that silently drop
@@ -222,6 +225,7 @@ pub struct CoreManager {
     releases_api: String,
     geo_base: String,
     api_timeout: Duration,
+    test_limit: Duration,
 }
 
 impl CoreManager {
@@ -242,6 +246,7 @@ impl CoreManager {
             releases_api: RELEASES_API.to_owned(),
             geo_base: GEO_BASE.to_owned(),
             api_timeout: API_TIMEOUT,
+            test_limit: TEST_LIMIT,
         }
     }
 
@@ -269,9 +274,14 @@ impl CoreManager {
     }
 
     pub fn is_installed(&self) -> bool {
-        self.xray_path().is_file()
-            && self.dir.join("geoip.dat").is_file()
-            && self.dir.join("geosite.dat").is_file()
+        self.xray_path().is_file() && self.missing_geo().is_empty()
+    }
+
+    fn missing_geo(&self) -> Vec<&'static str> {
+        GEO_FILES
+            .into_iter()
+            .filter(|f| !self.dir.join(f).is_file())
+            .collect()
     }
 
     /// Installed version tag (e.g. `v26.3.27`), if any.
@@ -336,10 +346,8 @@ impl CoreManager {
     /// On a failed download, a missing or different digest, a broken archive or a
     /// failed write. The previous installation stays in place.
     pub async fn install(&self, release: &Release, progress: impl FnMut(Progress)) -> Result<()> {
-        let missing: Vec<&'static str> = CORE_FILES
-            .into_iter()
-            .filter(|f| !GEO_FILES.contains(f) || !self.dir.join(f).is_file())
-            .collect();
+        let mut missing = self.missing_geo();
+        missing.insert(0, "xray");
         self.fetch(release, &self.dir, missing, progress).await
     }
 
@@ -477,17 +485,26 @@ impl CoreManager {
         let _ = std::fs::write(self.dir.join(stamp), b"");
     }
 
-    /// Installs the newest core if none is installed. Returns the version in
-    /// use.
+    /// Installs the newest core if none is installed, or the geo files that an
+    /// installed one lacks. Returns the version in use.
     ///
     /// # Errors
     ///
-    /// As [`CoreManager::latest_release`] and [`CoreManager::install`].
+    /// As [`CoreManager::latest_release`] and [`CoreManager::install`];
+    /// [`Error::GeoMissing`] when only geo files are missing and cannot be
+    /// downloaded.
     pub async fn ensure_installed(&self, mut progress: impl FnMut(Progress)) -> Result<String> {
-        if self.is_installed()
+        if self.xray_path().is_file()
             && let Some(version) = self.installed_version()
         {
             self.make_private();
+            for file in self.missing_geo() {
+                progress(Progress::Resolving);
+                self.fetch_geo(file).await.map_err(|e| Error::GeoMissing {
+                    file,
+                    source: Box::new(e),
+                })?;
+            }
             return Ok(version);
         }
         progress(Progress::Resolving);
@@ -532,6 +549,10 @@ impl CoreManager {
         read_version(&next.join("VERSION")).filter(|_| next.join("xray").is_file())
     }
 
+    fn refused_version(&self) -> Option<String> {
+        read_version(&self.dir.join(REFUSED_FILE))
+    }
+
     /// `VERSION` goes first: without it the staged core does not count.
     fn drop_staged(&self) {
         let _ = std::fs::remove_file(self.next_dir().join("VERSION"));
@@ -556,6 +577,7 @@ impl CoreManager {
             return Ok(None);
         };
         let result = match self.latest_release().await {
+            Ok(release) if self.refused_version().as_ref() == Some(&release.version) => Ok(None),
             Ok(release) => self.stage(&release, |_| {}).await,
             Err(e) => Err(e),
         };
@@ -567,15 +589,14 @@ impl CoreManager {
         result
     }
 
-    /// Downloads `release` to the staging directory unless it is there, was
-    /// refused or is no upgrade. The caller holds the lock.
+    /// Downloads `release` to the staging directory unless it is there or is no
+    /// upgrade. The caller holds the lock.
     async fn stage(
         &self,
         release: &Release,
         progress: impl FnMut(Progress),
     ) -> Result<Option<String>> {
         if self.staged_version().as_ref() == Some(&release.version)
-            || read_version(&self.dir.join(REFUSED_FILE)).as_ref() == Some(&release.version)
             || !is_upgrade(&release.version, self.installed_version().as_deref())
         {
             return Ok(None);
@@ -593,7 +614,9 @@ impl CoreManager {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] on a failed write; a core that works stays installed.
+    /// [`Error::Io`] on a failed write, [`Error::CoreExited`] or
+    /// [`Error::StartTimeout`] when the test itself did not finish. A core that
+    /// works stays installed, and an untested one keeps waiting.
     pub async fn adopt_upgrade(&self, config: &Path) -> Result<Option<Adoption>> {
         if !self.next_dir().join("VERSION").is_file() {
             return Ok(None);
@@ -602,6 +625,10 @@ impl CoreManager {
             return Ok(None);
         };
         self.adopt_staged(config).await
+    }
+
+    fn core_at(&self, xray: PathBuf) -> Supervisor {
+        Supervisor::new(xray, self.dir.clone())
     }
 
     /// [`CoreManager::adopt_upgrade`] for a caller that holds the lock.
@@ -617,16 +644,22 @@ impl CoreManager {
                 self.drop_staged();
                 return Ok(None);
             }
-            if let Err(e) = self.accepts(&staged_xray, config).await {
-                if self.accepts(&self.xray_path(), config).await.is_err() {
-                    return Ok(None);
+            let test = self.core_at(staged_xray.clone());
+            let tested = tokio::time::timeout(self.test_limit, test.test_config(config))
+                .await
+                .unwrap_or_else(|_| Err(Error::StartTimeout(format!("test of {version}"))));
+            match tested {
+                Ok(()) => {}
+                Err(Error::ConfigRejected(output)) => {
+                    let installed = self.core_at(self.xray_path());
+                    if installed.test_config(config).await.is_err() {
+                        return Ok(None);
+                    }
+                    crate::paths::write_private(&self.dir.join(REFUSED_FILE), version.as_bytes())?;
+                    self.drop_staged();
+                    return Ok(Some(Adoption::Refused { version, output }));
                 }
-                crate::paths::write_private(&self.dir.join(REFUSED_FILE), version.as_bytes())?;
-                self.drop_staged();
-                return Ok(Some(Adoption::Refused {
-                    version,
-                    output: e.to_string(),
-                }));
+                Err(e) => return Err(e),
             }
             std::fs::rename(&staged_xray, self.xray_path())
                 .map_err(|e| Error::io(self.xray_path(), e))?;
@@ -637,38 +670,12 @@ impl CoreManager {
         Ok(Some(Adoption::Adopted(version)))
     }
 
-    /// Runs `xray` on `config` with `-test`. Some cores open the tunnel device
-    /// even then, which one without capabilities may not do; the rest of the
-    /// configuration is what counts in that case.
-    async fn accepts(&self, xray: &Path, config: &Path) -> Result<()> {
-        let core = Supervisor::new(xray.to_path_buf(), self.dir.clone());
-        let result = core.test_config(config).await;
-        if !matches!(&result, Err(Error::ConfigRejected(out)) if out.contains("operation not permitted"))
-        {
-            return result;
-        }
-        let text = std::fs::read(config).map_err(|e| Error::io(config, e))?;
-        let mut value: serde_json::Value = serde_json::from_slice(&text)?;
-        let Some(inbounds) = value["inbounds"].as_array_mut() else {
-            return result;
-        };
-        let before = inbounds.len();
-        inbounds.retain(|i| i["protocol"] != "tun");
-        if inbounds.len() == before {
-            return result;
-        }
-        let without_tunnel = config.with_file_name("config-without-tunnel.json");
-        write_config(&without_tunnel, &value)?;
-        let result = core.test_config(&without_tunnel).await;
-        let _ = std::fs::remove_file(&without_tunnel);
-        result
-    }
-
     /// Makes sure the installed core can do tunnel routing, upgrading it to
     /// the newest release (pre-releases included, since the feature is not in
     /// a stable release yet) when it is too old. Returns the version in use and
-    /// whether the binary was replaced. Call it after
-    /// [`CoreManager::ensure_installed`].
+    /// whether the binary was replaced. A version refused before is tried again:
+    /// the refusal may be about another configuration, and the installed core
+    /// cannot serve this one. Call it after [`CoreManager::ensure_installed`].
     ///
     /// # Errors
     ///
@@ -729,7 +736,7 @@ impl CoreManager {
     ///
     /// On a failed download, a malformed or different digest or a failed write.
     pub async fn update_geo(&self) -> Result<()> {
-        let result = self.update_geo_from(&self.geo_base).await;
+        let result = self.fetch_all_geo().await;
         let retry = self.dir.join(GEO_RETRY_STAMP);
         match &result {
             Ok(()) => {
@@ -743,29 +750,33 @@ impl CoreManager {
         result
     }
 
-    async fn update_geo_from(&self, base: &str) -> Result<()> {
-        create_private_dir(&self.dir)?;
+    async fn fetch_all_geo(&self) -> Result<()> {
         for name in GEO_FILES {
-            let sum = self.small_text(&format!("{base}/{name}.sha256sum")).await?;
-            let expected = parse_sha256sum_line(&sum)
-                .ok_or_else(|| Error::MalformedDigest(name.to_owned()))?;
-            let (tmp, file) = TempFile::create(&self.dir, name, 0o644)?;
-            let url = format!("{base}/{name}");
-            let actual = self
-                .download(&url, MAX_GEO_SIZE, &tmp, file, |_, _| {})
-                .await?;
-            if actual != expected {
-                return Err(Error::Checksum {
-                    file: name.to_owned(),
-                    expected,
-                    actual,
-                });
-            }
-            tmp.persist(&self.dir.join(name))?;
-            sync_dir(&self.dir);
+            self.fetch_geo(name).await?;
         }
         let stamp = self.dir.join(GEO_STAMP);
-        std::fs::write(&stamp, b"").map_err(|e| Error::io(&stamp, e))?;
+        std::fs::write(&stamp, b"").map_err(|e| Error::io(&stamp, e))
+    }
+
+    async fn fetch_geo(&self, name: &'static str) -> Result<()> {
+        create_private_dir(&self.dir)?;
+        let url = format!("{}/{name}", self.geo_base);
+        let sum = self.small_text(&format!("{url}.sha256sum")).await?;
+        let expected =
+            parse_sha256sum_line(&sum).ok_or_else(|| Error::MalformedDigest(name.to_owned()))?;
+        let (tmp, file) = TempFile::create(&self.dir, name, 0o644)?;
+        let actual = self
+            .download(&url, MAX_GEO_SIZE, &tmp, file, |_, _| {})
+            .await?;
+        if actual != expected {
+            return Err(Error::Checksum {
+                file: name.to_owned(),
+                expected,
+                actual,
+            });
+        }
+        tmp.persist(&self.dir.join(name))?;
+        sync_dir(&self.dir);
         Ok(())
     }
 }
@@ -1547,6 +1558,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_geo_file_fetched_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_installed_core(dir.path(), "v26.9.9");
+        std::fs::remove_file(dir.path().join("geosite.dat")).unwrap();
+        // The release list would fail too, so asking for it is an error.
+        let broken = file_server(vec![]).await;
+        let mgr = CoreManager::new(dir.path().to_path_buf(), "test")
+            .with_geo_base(&broken)
+            .with_releases_api(&broken, Duration::from_secs(5));
+        let err = mgr.ensure_installed(|_| {}).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::GeoMissing {
+                    file: "geosite.dat",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        let sum = hex::encode(Sha256::digest(b"daily")).into_bytes();
+        let good = file_server(vec![
+            ("/geosite.dat.sha256sum", sum),
+            ("/geosite.dat", b"daily".to_vec()),
+        ])
+        .await;
+        let mgr = mgr.with_geo_base(&good);
+        assert_eq!(mgr.ensure_installed(|_| {}).await.unwrap(), "v26.9.9");
+        assert_eq!(
+            std::fs::read(dir.path().join("geosite.dat")).unwrap(),
+            b"daily"
+        );
+        for kept in ["xray", "geoip.dat"] {
+            assert_eq!(std::fs::read(dir.path().join(kept)).unwrap(), b"x");
+        }
+        assert!(mgr.geo_needs_update(), "the other file was not refreshed");
+    }
+
+    #[tokio::test]
     async fn altered_geo_file_refused() {
         let dir = tempfile::tempdir().unwrap();
         fake_installed_core(dir.path(), "v1.0.0");
@@ -1707,29 +1758,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_tunnel_permission_is_no_refusal() {
-        let no_tun =
-            "grep -q '\"tun\"' \"$c\" && { echo 'tun: operation not permitted'; exit 1; }\n";
-        for (rest, adopted) in [(ACCEPTS, true), (REFUSES, false)] {
-            let (_dir, mgr, config) =
-                upgradable(ACCEPTS, "v26.10.1", &format!("{no_tun}{rest}")).await;
-            std::fs::write(
-                &config,
-                r#"{"inbounds":[{"protocol":"mixed"},{"protocol":"tun"}]}"#,
-            )
-            .unwrap();
+    async fn unfinished_test_blames_no_core() {
+        for (next, hangs) in [("kill -9 $$", false), ("exec sleep 30", true)] {
+            let (_dir, mut mgr, config) = upgradable(ACCEPTS, "v26.10.1", next).await;
+            mgr.test_limit = if hangs {
+                Duration::from_millis(500)
+            } else {
+                TEST_LIMIT
+            };
             mgr.prepare_upgrade().await.unwrap();
-            let outcome = mgr.adopt_upgrade(&config).await.unwrap();
-            assert_eq!(
-                matches!(outcome, Some(Adoption::Adopted(_))),
-                adopted,
-                "{outcome:?}"
+            let outcome = tokio::time::timeout(Duration::from_secs(10), mgr.adopt_upgrade(&config))
+                .await
+                .expect("the test has a limit");
+            assert!(
+                matches!(
+                    outcome,
+                    Err(Error::CoreExited { .. } | Error::StartTimeout(_))
+                ),
+                "{next}: {outcome:?}"
             );
-            assert_eq!(
-                std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
-                2,
-                "the core and the configuration only"
-            );
+            assert_eq!(mgr.staged_version().as_deref(), Some("v26.10.1"), "{next}");
+            assert!(!mgr.dir().join(REFUSED_FILE).exists(), "{next}");
+            assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
         }
     }
 
@@ -1779,6 +1829,34 @@ mod tests {
             let installed = if ok { newest } else { "v26.3.27" };
             assert_eq!(mgr.installed_version().unwrap(), installed);
         }
+    }
+
+    #[tokio::test]
+    async fn tunnel_tries_a_refused_core_again() {
+        let next = "grep -q custom \"$c\" && exit 23; exit 0";
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.7.11", next).await;
+        std::fs::write(mgr.dir().join("VERSION"), "v26.3.27\n").unwrap();
+        std::fs::write(&config, r#"{"custom":1}"#).unwrap();
+        mgr.prepare_upgrade().await.unwrap();
+        let outcome = mgr.adopt_upgrade(&config).await.unwrap();
+        assert!(matches!(outcome, Some(Adoption::Refused { .. })));
+        std::fs::write(&config, "{}").unwrap();
+        let got = mgr.ensure_tun_capable(&config, |_| {}).await.unwrap();
+        assert_eq!(got, ("v26.7.11".to_owned(), true));
+    }
+
+    #[tokio::test]
+    async fn older_core_never_adopted() {
+        let (_dir, mgr, config) = upgradable(ACCEPTS, "v26.9.8", ACCEPTS).await;
+        assert_eq!(mgr.prepare_upgrade().await.unwrap(), None);
+        assert_eq!(mgr.staged_version(), None);
+        // Staged when it was newer; another copy of the app upgraded since.
+        let next = mgr.next_dir();
+        std::fs::write(next.join("xray"), core_script(ACCEPTS)).unwrap();
+        std::fs::write(next.join("VERSION"), "v26.9.8\n").unwrap();
+        assert_eq!(mgr.adopt_upgrade(&config).await.unwrap(), None);
+        assert_eq!(mgr.staged_version(), None);
+        assert_eq!(mgr.installed_version().unwrap(), "v26.9.9");
     }
 
     #[tokio::test]

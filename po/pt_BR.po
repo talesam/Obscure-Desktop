@@ -560,6 +560,10 @@ msgstr "Não foi possível acessar a internet para baixar o motor de conexão."
 msgid "Could not download the connection engine. Try again later."
 msgstr "Não foi possível baixar o motor de conexão. Tente novamente mais tarde."
 
+#: crates/obscure-app/src/humanize.rs:22
+msgid "The engine is missing the file %s, and it could not be downloaded. Check your internet connection."
+msgstr "Falta ao motor o arquivo %s, e não foi possível baixá-lo. Verifique sua conexão com a internet."
+
 #: crates/obscure-app/src/humanize.rs:20
 msgid "The downloaded file is corrupted. It will be downloaded again on the next attempt."
 msgstr "O arquivo baixado está corrompido. O download será refeito na próxima tentativa."

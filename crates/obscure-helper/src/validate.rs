@@ -12,9 +12,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 /// Validates `path` and returns it opened read-only. `owner` is the uid of
-/// the user who asked for the grant (`None` skips the ownership and mode
-/// checks, for read-only queries).
-pub fn open_xray_binary(path: &Path, owner: Option<u32>) -> Result<File, String> {
+/// the user who asked for the grant.
+pub fn open_xray_binary(path: &Path, owner: u32) -> Result<File, String> {
     check_layout(path)?;
     // Canonical means no `..`, no `.` and no symlink in any component.
     let canonical = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -25,7 +24,7 @@ pub fn open_xray_binary(path: &Path, owner: Option<u32>) -> Result<File, String>
 }
 
 /// The rest of [`open_xray_binary`], on a path that was canonical a moment ago.
-fn open_canonical(path: &Path, owner: Option<u32>) -> Result<File, String> {
+fn open_canonical(path: &Path, owner: u32) -> Result<File, String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK)
@@ -45,14 +44,12 @@ fn open_canonical(path: &Path, owner: Option<u32>) -> Result<File, String> {
     if meta.nlink() != 1 {
         return Err("refusing a file with several hard links".into());
     }
-    if let Some(uid) = owner {
-        if meta.uid() != uid {
-            return Err("the file does not belong to the requesting user".into());
-        }
-        // Whoever can run the file gets its capabilities.
-        if meta.mode() & 0o077 != 0 {
-            return Err("the file is open to other accounts".into());
-        }
+    if meta.uid() != owner {
+        return Err("the file does not belong to the requesting user".into());
+    }
+    // Whoever can run the file gets its capabilities.
+    if meta.mode() & 0o077 != 0 {
+        return Err("the file is open to other accounts".into());
     }
     Ok(file)
 }
@@ -107,8 +104,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    fn me() -> Option<u32> {
-        Some(std::fs::metadata("/proc/self").unwrap().uid())
+    fn me() -> u32 {
+        std::fs::metadata("/proc/self").unwrap().uid()
     }
 
     /// tempdir may live under a symlinked /tmp; work on its canonical path.
@@ -162,9 +159,9 @@ mod tests {
         std::fs::create_dir_all(&middle).unwrap();
         std::os::unix::fs::symlink(good.parent().unwrap(), middle.join("core")).unwrap();
         let middle = middle.join("core/xray");
-        let other = me().map(|uid| uid.wrapping_add(1));
+        let other = me().wrapping_add(1);
 
-        type Open = fn(&Path, Option<u32>) -> Result<File, String>;
+        type Open = fn(&Path, u32) -> Result<File, String>;
         let whole: Open = open_xray_binary;
         let rest: Open = open_canonical;
         for (open, path, owner, message) in [
@@ -197,11 +194,33 @@ mod tests {
     }
 
     #[test]
-    fn queries_skip_owner_and_mode() {
+    fn misleading_characters_refused() {
+        let layout = |c: char| check_layout(Path::new(&format!("/a{c}b/obscure/core/xray")));
+        for c in [
+            '\n', '\u{1b}', '\u{7f}', '\u{85}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
+            '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+        ] {
+            assert!(layout(c).is_err(), "{c:?}");
+        }
+        // The zero-width joiner is part of ordinary spelling in some scripts.
+        for c in ['é', '中', 'ש', '\u{200d}'] {
+            layout(c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn fifo_refused_without_waiting() {
         let (_d, root) = tmp();
         let core = root.join("obscure/core");
         std::fs::create_dir_all(&core).unwrap();
-        write(&core.join("xray"), 0o755);
-        open_xray_binary(&core.join("xray"), None).unwrap();
+        let fifo = core.join("xray");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(open_xray_binary(&fifo, me()).map(drop)));
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("waits for a writer");
+        assert!(result.unwrap_err().contains("regular file"));
     }
 }

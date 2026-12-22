@@ -1,6 +1,5 @@
 //! What `restore` does when the desktop's proxy settings changed after
-//! `apply`: a desktop is restored only while it still points at the port that
-//! was applied. One test per binary: it sets process env.
+//! `apply`: each value goes back only while it holds what was applied. One test per binary: it sets process env.
 
 mod common;
 
@@ -69,7 +68,7 @@ async fn user_changes_survive_restore() {
         set_kde(&rc, "2", "http://old.corp 3128", "socks://old.corp 1080");
     };
 
-    // Untouched by the user; a second `apply` keeps the first backup.
+    // Untouched by the user; a second `apply` keeps the user's settings.
     reset();
     sp.apply(PORT).await.unwrap();
     assert_eq!(gnome().1, "127.0.0.1");
@@ -101,6 +100,22 @@ async fn user_changes_survive_restore() {
     set_kde(&rc, "1", "http://127.0.0.1:2080", "socks://127.0.0.1:2080");
     sp.restore().await.unwrap();
     assert_eq!(kde(&rc), old_kde);
+
+    // The user set only the HTTP proxy, on both.
+    reset();
+    sp.apply(PORT).await.unwrap();
+    let http = gio::Settings::new("org.gnome.system.proxy.http");
+    http.set_string("host", "new.corp").unwrap();
+    http.set_int("port", 8080).unwrap();
+    let ours = "socks://127.0.0.1 2080";
+    set_kde(&rc, "1", "http://new.corp 8080", ours);
+    sp.restore().await.unwrap();
+    assert_eq!(gnome(), ("manual".into(), "new.corp".into(), 8080));
+    let socks = gio::Settings::new("org.gnome.system.proxy.socks");
+    assert_eq!(socks.string("host"), "old.corp");
+    assert_eq!(kde(&rc)["ProxyType"], "1");
+    assert_eq!(kde(&rc)["httpProxy"], "http://new.corp 8080");
+    assert_eq!(kde(&rc)["socksProxy"], "socks://old.corp 1080");
 
     // The user turned the proxy off: it stays off, without our addresses.
     reset();
