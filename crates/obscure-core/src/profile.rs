@@ -2,7 +2,7 @@
 //! Stored as JSON in `~/.config/obscure/profiles.json` with a `version`
 //! field for future migrations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,10 @@ pub struct ServerEntry {
     /// ISO 3166-1 alpha-2 of the server's IP, looked up offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
+    /// Name the subscription gives this server, set once the user renames
+    /// it: `server.name` then holds the user's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_name: Option<String>,
     #[serde(flatten)]
     pub server: Server,
 }
@@ -74,8 +78,26 @@ impl ServerEntry {
             id: uuid::Uuid::new_v4().to_string(),
             group: None,
             country: None,
+            listed_name: None,
             server,
         }
+    }
+
+    /// The server as the subscription lists it.
+    fn listed(&self) -> Server {
+        let name = self.listed_name.as_ref().unwrap_or(&self.server.name);
+        Server {
+            name: name.clone(),
+            ..self.server.clone()
+        }
+    }
+}
+
+/// The server without its name, to compare what it connects to.
+fn unnamed(server: &Server) -> Server {
+    Server {
+        name: String::new(),
+        ..server.clone()
     }
 }
 
@@ -360,8 +382,8 @@ impl Profiles {
     }
 
     /// Applies a fresh fetch to an existing subscription: metadata is
-    /// refreshed and the server list replaced. The selected server survives
-    /// if an identical server is still present.
+    /// refreshed and the server list replaced. A server that only changed its
+    /// name keeps its id, country and selection, and the user's name for it.
     pub fn update_subscription(&mut self, id: &str, fetched: &Fetched) -> bool {
         let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == id) else {
             return false;
@@ -384,45 +406,50 @@ impl Profiles {
     }
 
     /// Replaces the servers of `group` with `servers`. Exact duplicates in
-    /// the list are dropped, and each previous entry lends its id (and
-    /// country) to at most one new server, so ids stay unique.
+    /// the list are dropped, and each previous entry is carried over to at
+    /// most one new server, so ids stay unique.
     fn replace_group_servers(&mut self, group: &str, servers: &[Server]) {
-        let selected_server = self.selected_entry().map(|e| e.server.clone());
-        let mut old: HashMap<Server, (String, Option<String>)> = HashMap::new();
-        let mut kept = Vec::with_capacity(self.servers.len());
-        for e in std::mem::take(&mut self.servers) {
-            if e.group.as_deref() == Some(group) {
-                old.entry(e.server).or_insert((e.id, e.country));
-            } else {
-                kept.push(e);
-            }
-        }
+        let selected = self.selected_entry().map(|e| unnamed(&e.server));
+        let (previous, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.servers)
+            .into_iter()
+            .partition(|e| e.group.as_deref() == Some(group));
         self.servers = kept;
-        let mut seen: HashSet<&Server> = HashSet::with_capacity(servers.len());
-        for server in servers {
-            if !seen.insert(server) {
-                continue;
+
+        let mut listed = HashSet::with_capacity(servers.len());
+        let fresh: Vec<&Server> = servers.iter().filter(|s| listed.insert(*s)).collect();
+        let carried = carry_over(previous, &fresh);
+        for (server, previous) in fresh.into_iter().zip(carried) {
+            let mut entry = ServerEntry::new(server.clone());
+            entry.group = Some(group.to_owned());
+            if let Some(previous) = previous {
+                entry.id = previous.id;
+                entry.country = previous.country;
+                if previous.listed_name.is_some() {
+                    let listed = std::mem::replace(&mut entry.server.name, previous.server.name);
+                    entry.listed_name = Some(listed);
+                }
             }
-            // Keep ids stable for unchanged servers so the UI selection holds.
-            let (id, country) = old
-                .remove(server)
-                .unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), None));
-            self.servers.push(ServerEntry {
-                id,
-                group: Some(group.to_owned()),
-                country,
-                server: server.clone(),
-            });
+            self.servers.push(entry);
         }
-        // Restore or fix the selection.
+
         if self.selected_entry().is_some() {
             return;
         }
-        let still_there = selected_server
-            .as_ref()
-            .and_then(|s| self.servers.iter().find(|e| e.server == *s))
+        // A lost selection was in this group: another entry for the same
+        // server replaces it, else the first one of the group.
+        let in_group = || {
+            self.servers
+                .iter()
+                .filter(|e| e.group.as_deref() == Some(group))
+        };
+        self.selected = selected
+            .and_then(|lost| {
+                in_group()
+                    .find(|e| unnamed(&e.server) == lost)
+                    .or_else(|| in_group().next())
+            })
+            .or_else(|| self.servers.first())
             .map(|e| e.id.clone());
-        self.selected = still_there.or_else(|| self.servers.first().map(|e| e.id.clone()));
     }
 
     pub fn remove_subscription(&mut self, id: &str) -> bool {
@@ -465,7 +492,11 @@ impl Profiles {
         };
         match self.servers.iter_mut().find(|e| e.id == id) {
             Some(e) => {
-                e.server.name = name;
+                let previous = std::mem::replace(&mut e.server.name, name);
+                if e.group.is_some() {
+                    let listed = e.listed_name.take().unwrap_or(previous);
+                    e.listed_name = Some(listed).filter(|l| *l != e.server.name);
+                }
                 true
             }
             None => false,
@@ -489,6 +520,41 @@ impl Profiles {
     pub fn selected_entry(&self) -> Option<&ServerEntry> {
         self.selected.as_deref().and_then(|id| self.get(id))
     }
+}
+
+/// Finds the previous entry of each server in `fresh`: the identical one,
+/// else the next unused one that differs only by name.
+fn carry_over(previous: Vec<ServerEntry>, fresh: &[&Server]) -> Vec<Option<ServerEntry>> {
+    let mut seen = HashSet::new();
+    let mut previous: Vec<Option<ServerEntry>> = previous
+        .into_iter()
+        .filter(|e| seen.insert(e.id.clone()))
+        .map(Some)
+        .collect();
+    let mut identical: HashMap<Server, usize> = HashMap::with_capacity(previous.len());
+    for (i, entry) in previous.iter().flatten().enumerate() {
+        identical.entry(entry.listed()).or_insert(i);
+    }
+    let mut carried: Vec<Option<ServerEntry>> = fresh
+        .iter()
+        .map(|s| identical.get(*s).and_then(|&i| previous[i].take()))
+        .collect();
+
+    let mut renamed: HashMap<Server, VecDeque<ServerEntry>> = HashMap::new();
+    for entry in previous.into_iter().flatten() {
+        renamed
+            .entry(unnamed(&entry.server))
+            .or_default()
+            .push_back(entry);
+    }
+    for (slot, server) in carried.iter_mut().zip(fresh) {
+        if slot.is_none() {
+            *slot = renamed
+                .get_mut(&unnamed(server))
+                .and_then(VecDeque::pop_front);
+        }
+    }
+    carried
 }
 
 fn default_subscription_name(url: &str) -> String {
@@ -777,5 +843,97 @@ mod tests {
         assert!(p.rename(&id, &"z\n".repeat(2500)));
         assert_eq!(p.servers[0].server.name, "z".repeat(MAX_NAME_CHARS));
         assert!(!p.rename(&id, "\u{202e}\n"));
+    }
+
+    /// Servers named by the pairs, one endpoint per number.
+    fn panel(servers: &[(&str, u16)]) -> Fetched {
+        Fetched {
+            servers: servers
+                .iter()
+                .map(|(name, n)| Server {
+                    name: (*name).to_owned(),
+                    ..sample(*n)
+                })
+                .collect(),
+            ..fetched(&[])
+        }
+    }
+
+    fn ids(p: &Profiles) -> Vec<String> {
+        p.servers.iter().map(|e| e.id.clone()).collect()
+    }
+
+    #[test]
+    fn renamed_by_panel_keeps_identity() {
+        let mut p = Profiles::default();
+        p.add_servers([sample(1)]);
+        let sub = p.add_subscription(
+            "https://x.example/sub",
+            &panel(&[("10 GB", 7), ("3 days", 7), ("Rio", 7), ("Oslo", 8)]),
+        );
+        let before = ids(&p);
+        p.selected = Some(before[4].clone());
+        p.set_country(&before[4], Some("NO".into()));
+        p.update_subscription(
+            &sub,
+            &panel(&[("9 GB", 7), ("2 days", 7), ("Rio", 7), ("Oslo 9 GB", 8)]),
+        );
+        assert_eq!(ids(&p), before);
+        assert_eq!(p.selected.as_ref(), Some(&before[4]));
+        assert_eq!(p.servers[4].country.as_deref(), Some("NO"));
+        assert_eq!(p.servers[4].server.name, "Oslo 9 GB");
+    }
+
+    #[test]
+    fn user_name_survives_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut p = Profiles::default();
+        let sub = p.add_subscription(
+            "https://x.example/sub",
+            &panel(&[("A", 7), ("B", 7), ("C", 8)]),
+        );
+        let before = ids(&p);
+        assert!(p.rename(&before[1], "Mine"));
+        assert!(p.rename(&before[2], "Other"));
+        p.save(&path).unwrap();
+        let mut p = Profiles::load(&path).unwrap();
+        // Reordered, then renamed by the panel as well.
+        p.update_subscription(&sub, &panel(&[("B", 7), ("A", 7), ("C 9 GB", 8)]));
+        let names = |p: &Profiles| -> Vec<(String, String)> {
+            p.servers
+                .iter()
+                .map(|e| (e.id.clone(), e.server.name.clone()))
+                .collect()
+        };
+        let expected = vec![
+            (before[1].clone(), "Mine".to_owned()),
+            (before[0].clone(), "A".to_owned()),
+            (before[2].clone(), "Other".to_owned()),
+        ];
+        assert_eq!(names(&p), expected);
+        p.update_subscription(&sub, &panel(&[("B", 7), ("A", 7), ("C 8 GB", 8)]));
+        assert_eq!(names(&p), expected);
+        // Back to the panel's name: it follows the panel again.
+        assert!(p.rename(&before[2], "C 8 GB"));
+        p.update_subscription(&sub, &panel(&[("C 7 GB", 8)]));
+        assert_eq!(p.servers[0].server.name, "C 7 GB");
+    }
+
+    #[test]
+    fn lost_selection_stays_in_group() {
+        let mut p = Profiles::default();
+        p.add_servers([sample(1)]);
+        let sub = p.add_subscription(
+            "https://x.example/sub",
+            &panel(&[("A", 7), ("B", 8), ("B2", 8)]),
+        );
+        p.selected = Some(p.servers[3].id.clone());
+        // One entry of the same server left: it takes the selection.
+        p.update_subscription(&sub, &panel(&[("A", 7), ("B", 8)]));
+        assert_eq!(p.selected_entry().unwrap().server.name, "B");
+        // The server is gone: the first one of the group does.
+        p.update_subscription(&sub, &panel(&[("A", 7), ("D", 9)]));
+        assert_eq!(p.selected_entry().unwrap().server.name, "A");
     }
 }
