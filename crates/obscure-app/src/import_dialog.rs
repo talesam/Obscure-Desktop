@@ -282,8 +282,9 @@ impl ImportDialog {
             return;
         }
         let (servers, failed) = parse_many(&text);
+        let subscriptions = self.subscription_urls(&text);
         let mut hints = Vec::new();
-        if !self.subscription_urls(&text).is_empty() {
+        if !subscriptions.is_empty() {
             hints.push(gettext(
                 "Subscription address: the servers will be downloaded and kept up to date.",
             ));
@@ -312,8 +313,26 @@ impl ImportDialog {
                 .replace("%n", &failed.len().to_string()),
             );
         }
+        let left_out = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| looks_like_subscription_url(line))
+            .filter(|line| !subscriptions.iter().any(|url| url == line))
+            .count();
+        if left_out > 0 {
+            hints.push(left_out_message(left_out));
+        }
         self.show_hint(&hints.join(" "));
     }
+}
+
+fn left_out_message(addresses: usize) -> String {
+    ngettext(
+        "%n web address will not be added. If it is a subscription, paste it alone.",
+        "%n web addresses will not be added. If they are subscriptions, paste one at a time.",
+        addresses as u32,
+    )
+    .replace("%n", &addresses.to_string())
 }
 
 /// If the text is a single `http(s)://` address, returns it.

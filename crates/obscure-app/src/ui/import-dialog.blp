@@ -5,6 +5,7 @@ template $ObscureImportDialog: Adw.Dialog {
   title: _("Add Server");
   content-width: 480;
   content-height: 420;
+  focus-widget: text_view;
 
   child: Adw.ToolbarView {
     [top]
@@ -38,7 +39,7 @@ template $ObscureImportDialog: Adw.Dialog {
       margin-start: 12;
       margin-end: 12;
 
-      Label {
+      Label intro_label {
         label: _("Paste server links (one per line) or the address of your subscription.");
         wrap: true;
         xalign: 0;
@@ -57,6 +58,11 @@ template $ObscureImportDialog: Adw.Dialog {
         ]
 
         TextView text_view {
+          accessibility {
+            labelled-by: intro_label;
+          }
+
+          accepts-tab: false;
           wrap-mode: char;
           top-margin: 8;
           bottom-margin: 8;
@@ -66,10 +72,10 @@ template $ObscureImportDialog: Adw.Dialog {
         }
       }
 
-      Box {
-        orientation: horizontal;
-        spacing: 6;
-        halign: center;
+      Adw.WrapBox {
+        align: 0.5;
+        child-spacing: 6;
+        line-spacing: 6;
 
         Button paste_button {
           clicked => $on_paste_clicked() swapped;
