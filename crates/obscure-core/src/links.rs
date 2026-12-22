@@ -469,7 +469,9 @@ pub(crate) fn clean_name(name: &str) -> Option<String> {
         let last = clean.chars().next_back();
         // Joiners shape emoji and Persian or Indic words; between ASCII
         // letters they only hide.
-        let keep = if is_joiner(c) {
+        let keep = if is_tag(c) {
+            last.is_some_and(|l| l == '\u{1f3f4}' || is_tag(l))
+        } else if is_joiner(c) {
             last.is_some_and(|l| !l.is_ascii() && (is_base(l) || is_variation(l)))
                 && chars.peek().is_some_and(|n| !n.is_ascii() && is_base(*n))
         } else {
@@ -493,13 +495,19 @@ fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}')
 }
 
+/// The letters after a black flag that make it England's, Scotland's or
+/// Wales's.
+fn is_tag(c: char) -> bool {
+    matches!(c, '\u{e0020}'..='\u{e007f}')
+}
+
 /// Whether a joiner or a variation selector can apply to the character.
 fn is_base(c: char) -> bool {
-    !c.is_whitespace() && !is_joiner(c) && !is_variation(c)
+    !c.is_whitespace() && !is_joiner(c) && !is_variation(c) && !is_tag(c)
 }
 
 /// Characters that show nothing or reorder the text around them, except
-/// the joiners and the two selectors emoji use.
+/// the joiners, tags and the two selectors emoji use.
 fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(c,
@@ -509,7 +517,7 @@ fn is_invisible(c: char) -> bool {
             | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e001f}' | '\u{e0080}'..='\u{e0fff}')
 }
 
 pub(crate) fn name_or_default(name: &str, host: &str, port: u16) -> String {
@@ -2289,5 +2297,18 @@ mod tests {
             assert!(legacy(endpoint, tail).is_err(), "{endpoint} {tail}");
         }
         assert_eq!(legacy("h.example:1#x", "#N").unwrap().name, "N");
+    }
+
+    #[test]
+    fn flag_tags_survive_cleaning() {
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let name = format!("{england} London");
+        assert_eq!(clean_name(&name).as_deref(), Some(name.as_str()));
+        assert_eq!(clean_name("a\u{e0067}b\u{e0062}").as_deref(), Some("ab"));
+        assert_eq!(
+            clean_name("é\u{200d}\u{e0067}b").as_deref(),
+            Some("éb"),
+            "a joiner before a dropped tag"
+        );
     }
 }
