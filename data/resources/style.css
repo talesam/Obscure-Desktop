@@ -32,6 +32,19 @@ statuspage.obscure-hero .icon {
   padding: 8px;
 }
 
+.obscure-quota.warning > trough > block.filled {
+  background-color: var(--warning-bg-color);
+}
+
+.obscure-quota.error > trough > block.filled {
+  background-color: var(--error-bg-color);
+}
+
+.obscure-expired .subtitle {
+  color: var(--error-color);
+  opacity: 1;
+}
+
 .obscure-latency {
   font-weight: 600;
 }

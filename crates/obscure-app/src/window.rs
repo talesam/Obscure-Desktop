@@ -568,9 +568,31 @@ impl ObscureWindow {
             .valign(gtk::Align::Center)
             .width_request(72)
             .build();
-        bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_LOW, 0.8);
-        bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_HIGH, 0.95);
-        bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_FULL, 1.0);
+        // GTK's own offsets color a full bar as good.
+        for offset in [
+            gtk::LEVEL_BAR_OFFSET_LOW,
+            gtk::LEVEL_BAR_OFFSET_HIGH,
+            gtk::LEVEL_BAR_OFFSET_FULL,
+        ] {
+            bar.remove_offset_value(Some(offset));
+        }
+        bar.add_css_class("obscure-quota");
+        let update_colors = clone!(
+            #[weak]
+            bar,
+            #[weak]
+            row,
+            move |s: &SubscriptionObject| {
+                let level = s.quota_level();
+                for class in ["warning", "error"] {
+                    set_css_class(&bar, class, level == class);
+                }
+                set_css_class(&row, "obscure-expired", s.expired());
+            }
+        );
+        sub.connect_quota_level_notify(update_colors.clone());
+        sub.connect_expired_notify(update_colors.clone());
+        update_colors(sub);
         sub.bind_property("fraction", &bar, "value")
             .sync_create()
             .build();
@@ -801,6 +823,14 @@ impl ObscureWindow {
             ),
         );
         dialog.present(Some(self));
+    }
+}
+
+fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+    if on {
+        widget.add_css_class(class);
+    } else {
+        widget.remove_css_class(class);
     }
 }
 
