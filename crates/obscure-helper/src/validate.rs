@@ -1,7 +1,7 @@
 //! Only ever touch a file that really is the Xray binary managed by Obscure
 //! for the requesting user: absolute canonical path (no symlink anywhere),
 //! regular file named `xray` inside `<data dir>/obscure/core/`, owned by
-//! that user and with a single hard link.
+//! that user, closed to every other account and with a single hard link.
 //!
 //! The file is opened once and every later step works on that descriptor,
 //! so swapping the path after validation cannot redirect the operation.
@@ -12,8 +12,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 /// Validates `path` and returns it opened read-only. `owner` is the uid of
-/// the user who asked for the grant (`None` skips the ownership check, for
-/// read-only queries).
+/// the user who asked for the grant (`None` skips the ownership and mode
+/// checks, for read-only queries).
 pub fn open_xray_binary(path: &Path, owner: Option<u32>) -> Result<File, String> {
     check_layout(path)?;
     // Canonical means no `..`, no `.` and no symlink in any component.
@@ -45,10 +45,14 @@ fn open_canonical(path: &Path, owner: Option<u32>) -> Result<File, String> {
     if meta.nlink() != 1 {
         return Err("refusing a file with several hard links".into());
     }
-    if let Some(uid) = owner
-        && meta.uid() != uid
-    {
-        return Err("the file does not belong to the requesting user".into());
+    if let Some(uid) = owner {
+        if meta.uid() != uid {
+            return Err("the file does not belong to the requesting user".into());
+        }
+        // Whoever can run the file gets its capabilities.
+        if meta.mode() & 0o077 != 0 {
+            return Err("the file is open to other accounts".into());
+        }
     }
     Ok(file)
 }
@@ -99,6 +103,8 @@ pub fn pkexec_uid() -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     fn me() -> Option<u32> {
@@ -112,6 +118,11 @@ mod tests {
         (dir, root)
     }
 
+    fn write(path: &Path, mode: u32) {
+        std::fs::write(path, b"x").unwrap();
+        std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
     #[test]
     fn managed_layouts_accepted() {
         let (_d, root) = tmp();
@@ -120,7 +131,7 @@ mod tests {
         for data in ["obscure", "é/obscure", "io.github.talesam.Obscure.Devel"] {
             let core = root.join(data).join("core");
             std::fs::create_dir_all(&core).unwrap();
-            std::fs::write(core.join("xray"), b"x").unwrap();
+            write(&core.join("xray"), 0o700);
             open_xray_binary(&core.join("xray"), me()).expect(data);
         }
     }
@@ -132,7 +143,7 @@ mod tests {
         let file = |path: &str| {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, b"x").unwrap();
+            write(&path, 0o700);
             path
         };
         let dir = root.join("dir/obscure/core/xray");
@@ -140,6 +151,10 @@ mod tests {
         let good = file("obscure/core/xray");
         let linked = file("linked/obscure/core/xray");
         std::fs::hard_link(&linked, root.join("elsewhere")).unwrap();
+        let group = file("group/obscure/core/xray");
+        write(&group, 0o710);
+        let others = file("others/obscure/core/xray");
+        write(&others, 0o701);
         let last = root.join("last/obscure/core/xray");
         std::fs::create_dir_all(last.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&good, &last).unwrap();
@@ -173,6 +188,8 @@ mod tests {
             (whole, dir, me(), "regular file"),
             (whole, linked, me(), "hard links"),
             (whole, good, other, "requesting user"),
+            (whole, group, me(), "other accounts"),
+            (whole, others, me(), "other accounts"),
         ] {
             let error = open(&path, owner).expect_err(message);
             assert!(error.contains(message), "{}: {error}", path.display());
@@ -180,11 +197,11 @@ mod tests {
     }
 
     #[test]
-    fn queries_skip_the_owner() {
+    fn queries_skip_owner_and_mode() {
         let (_d, root) = tmp();
         let core = root.join("obscure/core");
         std::fs::create_dir_all(&core).unwrap();
-        std::fs::write(core.join("xray"), b"x").unwrap();
+        write(&core.join("xray"), 0o755);
         open_xray_binary(&core.join("xray"), None).unwrap();
     }
 }
