@@ -3,7 +3,6 @@
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use gettextrs::gettext;
 use gtk::glib;
 
 use crate::connection::ConnectionManager;
@@ -14,6 +13,12 @@ mod imp {
     #[derive(Debug, Default, gtk::CompositeTemplate)]
     #[template(resource = "/io/github/talesam/Obscure/ui/log-dialog.ui")]
     pub struct LogDialog {
+        #[template_child]
+        pub copy_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub clear_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub scrolled: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
@@ -53,6 +58,19 @@ mod imp {
                 m.clear_log();
             }
             self.text_view.buffer().set_text("");
+            self.show_log(false);
+            // The button that had the focus cannot keep it.
+            self.obj().child_focus(gtk::DirectionType::TabForward);
+        }
+    }
+
+    impl LogDialog {
+        /// Shows the log, or that there is none.
+        pub fn show_log(&self, any: bool) {
+            self.stack
+                .set_visible_child_name(if any { "log" } else { "empty" });
+            self.copy_button.set_sensitive(any);
+            self.clear_button.set_sensitive(any);
         }
     }
 
@@ -80,12 +98,8 @@ impl LogDialog {
         imp.manager.set(manager.clone()).expect("set once");
 
         let lines = manager.log_lines();
-        let text = if lines.is_empty() {
-            gettext("Nothing logged yet. Connect to see what the engine reports.")
-        } else {
-            lines.join("\n")
-        };
-        imp.text_view.buffer().set_text(&text);
+        imp.text_view.buffer().set_text(&lines.join("\n"));
+        imp.show_log(!lines.is_empty());
         crate::textlog::trim(&imp.text_view.buffer(), crate::textlog::MAX_VIEW_LINES);
         crate::textlog::scroll_to_end(&imp.scrolled);
 
@@ -97,6 +111,7 @@ impl LogDialog {
                 dialog,
                 move |_m: ConnectionManager, line: String| {
                     let imp = dialog.imp();
+                    imp.show_log(true);
                     crate::textlog::append_line(&imp.text_view, &imp.scrolled, |b, end| {
                         b.insert(end, &line)
                     });
