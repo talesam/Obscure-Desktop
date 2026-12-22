@@ -1038,24 +1038,19 @@ fn parse_trojan(link: &str) -> Result<Server> {
 fn parse_shadowsocks(link: &str) -> Result<Server> {
     let body = &link["ss://".len()..];
     // Legacy: ss://base64(method:password@host:port)#name
-    if !body.contains('@') {
-        let (b64, frag) = body.split_once('#').unwrap_or((body, ""));
+    let (b64, frag) = body.split_once('#').unwrap_or((body, ""));
+    if !b64.contains('@') {
         let bytes = decode_base64_lenient(b64)
             .ok_or_else(|| Error::MalformedLink("legacy ss link is not base64".into()))?;
-        let inner = String::from_utf8_lossy(&bytes).into_owned();
-        // Decoding once is enough; anything else would recurse forever on
-        // an empty body (`ss://#x`).
-        if !inner.contains('@') {
-            return Err(Error::MalformedLink(
-                "legacy ss link without `method:password@host:port`".into(),
-            ));
-        }
-        return parse_shadowsocks_sip002(&format!("ss://{inner}#{frag}"));
+        let inner = String::from_utf8(bytes)
+            .map_err(|_| Error::MalformedLink("legacy ss link is not text".into()))?;
+        // The credentials are literal text; only the endpoint is URL syntax.
+        let (userinfo, endpoint) = inner.trim().rsplit_once('@').ok_or_else(|| {
+            Error::MalformedLink("legacy ss link without `method:password@host:port`".into())
+        })?;
+        let p = parse_url_like(&format!("ss://{endpoint}#{frag}"))?;
+        return shadowsocks_server(&p, userinfo);
     }
-    parse_shadowsocks_sip002(link)
-}
-
-fn parse_shadowsocks_sip002(link: &str) -> Result<Server> {
     let p = parse_url_like(link)?;
     // SIP002: userinfo is base64url(method:password) or plain method:password (2022).
     let userinfo = if p.userinfo.contains(':') {
@@ -1067,6 +1062,10 @@ fn parse_shadowsocks_sip002(link: &str) -> Result<Server> {
                 Error::MalformedLink("ss userinfo is neither base64 nor method:password".into())
             })?
     };
+    shadowsocks_server(&p, &userinfo)
+}
+
+fn shadowsocks_server(p: &Parsed, userinfo: &str) -> Result<Server> {
     let (method, password) = userinfo
         .split_once(':')
         .ok_or_else(|| Error::MalformedLink("ss userinfo without `method:password`".into()))?;
@@ -1940,6 +1939,31 @@ mod tests {
         ] {
             let s = parse_link(&format!("{base}?{query}#S")).unwrap();
             assert_eq!(s.transport, Transport::PLAIN_TCP, "{query}");
+        }
+    }
+
+    #[test]
+    fn legacy_shadowsocks_password_stays_literal() {
+        let legacy = |inner: &str| parse_link(&format!("ss://{}#a@b", STANDARD.encode(inner)));
+        for password in ["a/b#c?d", "%41", "p@ss:w", " "] {
+            let s = legacy(&format!("aes-256-gcm:{password}@[2001:db8::1]:9000\n")).unwrap();
+            assert_eq!(
+                s.auth,
+                Auth::Shadowsocks {
+                    method: "aes-256-gcm".into(),
+                    password: password.into()
+                }
+            );
+            assert_eq!((s.address.as_str(), s.port), ("2001:db8::1", 9000));
+            assert_eq!(s.name, "a@b");
+            assert_eq!(parse_link(&to_link(&s)).unwrap(), s);
+        }
+        for inner in [
+            "aes-256-gcm:pw@h.example",
+            "aes-256-gcm@h.example:1",
+            "aes-256-gcm:pw@h.example:1/?plugin=obfs-local",
+        ] {
+            assert!(legacy(inner).is_err(), "{inner}");
         }
     }
 }
