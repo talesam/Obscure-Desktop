@@ -520,6 +520,14 @@ msgstr "Falha na ligação"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Não foi possível ler os servidores guardados. Foi mantida uma cópia junto ao ficheiro de definições e a lista começa vazia."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Não foi possível ler alguns servidores guardados, que ficaram de fora. Foi mantida uma cópia da lista completa junto ao ficheiro de definições."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Não foi possível ler todos os servidores guardados nem fazer uma cópia. As alterações feitas agora não serão guardadas."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Este tipo de ligação ainda não é suportado: %s"

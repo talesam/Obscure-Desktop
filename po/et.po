@@ -520,6 +520,14 @@ msgstr "Ühendumine nurjus"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Salvestatud servereid ei õnnestunud lugeda. Seadete faili kõrvale jäeti koopia ja loend algab tühjana."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Mõnda salvestatud serverit ei õnnestunud lugeda ja need jäeti välja. Seadete faili kõrvale jäeti kogu loendi koopia."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Kõiki salvestatud servereid ei õnnestunud lugeda ja koopiat ei saanud teha. Praegu tehtud muudatusi ei salvestata."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Seda tüüpi linki veel ei toetata: %s"

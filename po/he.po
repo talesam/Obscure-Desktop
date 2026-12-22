@@ -520,6 +520,14 @@ msgstr "ההתחברות נכשלה"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "לא ניתן היה לקרוא את השרתים השמורים. עותק נשמר ליד קובץ ההגדרות והרשימה מתחילה ריקה."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "לא ניתן היה לקרוא חלק מהשרתים השמורים והם הושמטו. עותק של הרשימה המלאה נשמר ליד קובץ ההגדרות."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "לא ניתן היה לקרוא את כל השרתים השמורים ולא ניתן היה ליצור עותק. שינויים שייעשו עכשיו לא יישמרו."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "סוג הקישור הזה עדיין לא נתמך: %s"

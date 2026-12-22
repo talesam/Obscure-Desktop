@@ -518,6 +518,14 @@ msgstr "连接失败"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "无法读取已保存的服务器。已在设置文件旁保留一份副本，列表将从空白开始。"
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "部分已保存的服务器无法读取，已被略过。完整列表的副本已保留在设置文件旁。"
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "部分已保存的服务器无法读取，也无法创建副本。现在所做的更改不会被保存。"
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "暂不支持这种链接：%s"

@@ -520,6 +520,14 @@ msgstr "Η σύνδεση απέτυχε"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Δεν ήταν δυνατή η ανάγνωση των αποθηκευμένων διακομιστών. Κρατήθηκε αντίγραφο δίπλα στο αρχείο ρυθμίσεων και η λίστα ξεκινά κενή."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Δεν ήταν δυνατή η ανάγνωση ορισμένων αποθηκευμένων διακομιστών και παραλείφθηκαν. Κρατήθηκε αντίγραφο της πλήρους λίστας δίπλα στο αρχείο ρυθμίσεων."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Δεν ήταν δυνατή η ανάγνωση όλων των αποθηκευμένων διακομιστών ούτε η δημιουργία αντιγράφου. Οι αλλαγές που θα κάνετε τώρα δεν θα αποθηκευτούν."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Αυτός ο τύπος συνδέσμου δεν υποστηρίζεται ακόμη: %s"

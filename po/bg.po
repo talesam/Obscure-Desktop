@@ -520,6 +520,14 @@ msgstr "Свързването не успя"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Запазените сървъри не можаха да бъдат прочетени. Копие е запазено до файла с настройки и списъкът започва празен."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Някои запазени сървъри не можаха да бъдат прочетени и бяха пропуснати. Копие на пълния списък е запазено до файла с настройки."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Не всички запазени сървъри можаха да бъдат прочетени и не можа да бъде направено копие. Промените, направени сега, няма да бъдат запазени."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Този вид връзка още не се поддържа: %s"

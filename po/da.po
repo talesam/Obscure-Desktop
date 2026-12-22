@@ -520,6 +520,14 @@ msgstr "Forbindelsen mislykkedes"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Dine gemte servere kunne ikke læses. En kopi blev gemt ved siden af indstillingsfilen, og listen starter tom."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Nogle gemte servere kunne ikke læses og blev udeladt. En kopi af hele listen blev gemt ved siden af indstillingsfilen."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Ikke alle gemte servere kunne læses, og der kunne ikke laves en kopi. Ændringer, du foretager nu, bliver ikke gemt."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Denne type link understøttes endnu ikke: %s"

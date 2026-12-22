@@ -520,6 +520,14 @@ msgstr "A kapcsolódás nem sikerült"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "A mentett szervereket nem sikerült beolvasni. Egy másolat megmaradt a beállításfájl mellett, és a lista üresen indul."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Néhány mentett szervert nem sikerült beolvasni, ezért kimaradtak. A teljes lista másolata megmaradt a beállításfájl mellett."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Nem sikerült minden mentett szervert beolvasni, és másolat sem készülhetett. A most végzett módosítások nem lesznek elmentve."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Ez a hivatkozástípus még nem támogatott: %s"

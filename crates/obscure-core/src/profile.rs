@@ -3,7 +3,7 @@
 //! field for future migrations.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +181,21 @@ pub struct Profiles {
     /// Raw Xray JSON that replaces the generated configuration when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_override: Option<String>,
+    /// Set after [`LoadProblem::NotSaving`].
+    #[serde(skip)]
+    refuses_saves: bool,
+}
+
+/// What [`Profiles::load_or_recover`] could not read, for the user to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadProblem {
+    /// The whole file: it was moved to this path and the profile is empty.
+    MovedAside(PathBuf),
+    /// Some server entries: the file was copied to this path first.
+    EntriesDropped(PathBuf),
+    /// Neither a move nor a copy worked: [`Profiles::save`] refuses to
+    /// replace the file.
+    NotSaving,
 }
 
 /// Reads the server list entry by entry, so one bad entry (hand-edited, or
@@ -237,6 +252,7 @@ impl Default for Profiles {
             prerelease: false,
             custom_rules: Vec::new(),
             config_override: None,
+            refuses_saves: false,
         }
     }
 }
@@ -250,44 +266,63 @@ impl Profiles {
     /// profiles file.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
-            Ok(bytes) => {
-                let mut p: Profiles = serde_json::from_slice(&bytes)?;
-                p.migrate();
-                Ok(p)
-            }
+            Ok(bytes) => Ok(Self::parse(&bytes)?.0),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(Error::io(path, e)),
         }
     }
 
-    /// Like [`Profiles::load`], but never loses the user's data: a file that
-    /// cannot be parsed is moved aside to `<name>.corrupt-<unix time>` before
-    /// falling back to the default, so the next save does not overwrite it.
-    /// Returns the backup path when that happened.
-    pub fn load_or_recover(path: &Path) -> (Self, Option<std::path::PathBuf>) {
-        match Self::load(path) {
-            Ok(p) => (p, None),
-            Err(Error::Json(e)) => {
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let mut name = path.file_name().unwrap_or_default().to_os_string();
-                name.push(format!(".corrupt-{secs}"));
-                let backup = path.with_file_name(name);
-                tracing::error!("cannot parse {}: {e}", path.display());
-                match std::fs::rename(path, &backup) {
-                    Ok(()) => (Self::default(), Some(backup)),
-                    Err(err) => {
-                        tracing::error!("cannot move {} aside: {err}", path.display());
-                        (Self::default(), None)
-                    }
-                }
-            }
+    /// The profile, and whether some server entries were dropped as unusable.
+    fn parse(bytes: &[u8]) -> Result<(Self, bool)> {
+        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        let listed = json["servers"].as_array().map_or(0, Vec::len);
+        let mut profiles: Self = serde_json::from_value(json)?;
+        let dropped = profiles.servers.len() < listed;
+        profiles.migrate();
+        Ok((profiles, dropped))
+    }
+
+    /// Like [`Profiles::load`], but never loses the user's data: what cannot
+    /// be read is first kept in `<name>.corrupt-<unix time>`, and when that
+    /// fails too the profile refuses to be saved.
+    pub fn load_or_recover(path: &Path) -> (Self, Option<LoadProblem>) {
+        let failure = match std::fs::read(path) {
+            Ok(bytes) => match Self::parse(&bytes) {
+                Ok((profiles, false)) => return (profiles, None),
+                Ok((profiles, true)) => return profiles.keep_dropped(path, &bytes),
+                Err(e) => e,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => Error::io(path, e),
+        };
+        tracing::error!("cannot load {}: {failure}", path.display());
+        let backup = backup_path(path);
+        match std::fs::rename(path, &backup) {
+            Ok(()) => (Self::default(), Some(LoadProblem::MovedAside(backup))),
             Err(e) => {
-                tracing::error!("cannot load profiles: {e}");
-                (Self::default(), None)
+                tracing::error!("cannot move {} aside: {e}", path.display());
+                Self::default().refusing_saves()
             }
         }
+    }
+
+    /// Copies the file aside, then rewrites it without the entries that were
+    /// dropped, so the next start does not copy it again.
+    fn keep_dropped(self, path: &Path, original: &[u8]) -> (Self, Option<LoadProblem>) {
+        let backup = backup_path(path);
+        if let Err(e) = crate::paths::write_private(&backup, original) {
+            tracing::error!("cannot copy {} aside: {e}", path.display());
+            return self.refusing_saves();
+        }
+        if let Err(e) = self.save(path) {
+            tracing::warn!("cannot rewrite the profiles: {e}");
+        }
+        (self, Some(LoadProblem::EntriesDropped(backup)))
+    }
+
+    fn refusing_saves(mut self) -> (Self, Option<LoadProblem>) {
+        self.refuses_saves = true;
+        (self, Some(LoadProblem::NotSaving))
     }
 
     /// Atomically writes to `path` (unique temp file + rename, mode 0600:
@@ -295,8 +330,13 @@ impl Profiles {
     ///
     /// # Errors
     ///
-    /// As [`crate::paths::write_private`].
+    /// As [`crate::paths::write_private`]; [`Error::Io`] after
+    /// [`LoadProblem::NotSaving`].
     pub fn save(&self, path: &Path) -> Result<()> {
+        if self.refuses_saves {
+            let reason = "the file holds data that could not be read or copied";
+            return Err(Error::io(path, std::io::Error::other(reason)));
+        }
         let json = serde_json::to_vec_pretty(self)?;
         crate::paths::write_private(path, &json)
     }
@@ -522,6 +562,16 @@ impl Profiles {
     }
 }
 
+/// An unused name next to `path` for a copy of it.
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".corrupt-{}", now()));
+    while path.with_file_name(&name).symlink_metadata().is_ok() {
+        name.push("-1");
+    }
+    path.with_file_name(name)
+}
+
 /// Finds the previous entry of each server in `fresh`: the identical one,
 /// else the next unused one that differs only by name.
 fn carry_over(previous: Vec<ServerEntry>, fresh: &[&Server]) -> Vec<Option<ServerEntry>> {
@@ -576,7 +626,9 @@ mod tests {
         std::fs::write(&path, b"{\"servers\": [{\"kind\": \"from-the-future\"").unwrap();
         let (p, backup) = Profiles::load_or_recover(&path);
         assert!(p.servers.is_empty());
-        let backup = backup.expect("backup path");
+        let Some(LoadProblem::MovedAside(backup)) = backup else {
+            panic!("{backup:?}");
+        };
         assert!(!path.exists());
         assert_eq!(
             std::fs::read(&backup).unwrap(),
@@ -935,5 +987,82 @@ mod tests {
         // The server is gone: the first one of the group does.
         p.update_subscription(&sub, &panel(&[("A", 7), ("D", 9)]));
         assert_eq!(p.selected_entry().unwrap().server.name, "A");
+    }
+
+    fn files_in(dir: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    }
+
+    #[test]
+    fn unreadable_file_is_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        // Reading a directory fails with an error other than "not found",
+        // for root as well.
+        std::fs::create_dir(&path).unwrap();
+        let (p, problem) = Profiles::load_or_recover(&path);
+        let Some(LoadProblem::MovedAside(backup)) = problem else {
+            panic!("{problem:?}");
+        };
+        assert!(backup.is_dir());
+        p.save(&path).unwrap();
+    }
+
+    #[test]
+    fn unbacked_file_is_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let lock = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for contents in ["{", r#"{"version":1,"servers":[42]}"#] {
+            std::fs::write(&path, contents).unwrap();
+            lock(0o500);
+            if std::fs::write(dir.path().join("probe"), "").is_ok() {
+                eprintln!("skipping: running as root");
+                return;
+            }
+            let (p, problem) = Profiles::load_or_recover(&path);
+            lock(0o700);
+            assert_eq!(problem, Some(LoadProblem::NotSaving));
+            assert!(p.save(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn dropped_entries_leave_a_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut p = Profiles::default();
+        p.add_servers([sample(1)]);
+        let mut json = serde_json::to_value(&p).unwrap();
+        json["servers"].as_array_mut().unwrap().push(42.into());
+        let original = json.to_string();
+        std::fs::write(&path, &original).unwrap();
+
+        let (loaded, problem) = Profiles::load_or_recover(&path);
+        assert_eq!(loaded.servers, p.servers);
+        let Some(LoadProblem::EntriesDropped(copy)) = problem else {
+            panic!("{problem:?}");
+        };
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // The next start neither reports it again nor makes another copy.
+        assert_eq!(Profiles::load_or_recover(&path), (loaded, None));
+        assert_eq!(files_in(dir.path()).len(), 2);
+
+        // A second loss within the same second keeps the first copy.
+        std::fs::write(&path, "{").unwrap();
+        Profiles::load_or_recover(&path);
+        assert_eq!(files_in(dir.path()).len(), 2);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
     }
 }

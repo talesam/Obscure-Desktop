@@ -518,6 +518,14 @@ msgstr "연결 실패"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "저장된 서버를 읽을 수 없습니다. 설정 파일 옆에 사본을 남겼으며 목록은 비어 있는 상태로 시작합니다."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "저장된 서버 일부를 읽을 수 없어 제외했습니다. 전체 목록의 사본을 설정 파일 옆에 남겼습니다."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "저장된 서버 일부를 읽을 수 없고 사본도 만들 수 없습니다. 지금 변경하는 내용은 저장되지 않습니다."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "이 종류의 링크는 아직 지원되지 않습니다: %s"

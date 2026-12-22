@@ -520,6 +520,14 @@ msgstr "Bağlantı başarısız"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Kayıtlı sunucular okunamadı. Ayarlar dosyasının yanında bir kopya tutuldu ve liste boş olarak başlıyor."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Bazı kayıtlı sunucular okunamadı ve listeye alınmadı. Tam listenin bir kopyası ayarlar dosyasının yanında tutuldu."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Kayıtlı sunucuların tümü okunamadı ve kopya oluşturulamadı. Şimdi yapılan değişiklikler kaydedilmeyecek."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Bu bağlantı türü henüz desteklenmiyor: %s"

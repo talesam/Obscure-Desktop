@@ -14,7 +14,7 @@ use obscure_core::access::{AccessEvent, parse_access_line};
 use obscure_core::config::{ConfigOptions, build};
 use obscure_core::core_manager::{CoreManager, Progress};
 use obscure_core::links::Server;
-use obscure_core::profile::{ApplyMode, Profiles, RoutePreset, RouteRule};
+use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
 use obscure_core::supervisor::{CoreEvent, RestartPolicy, RunningCore, Supervisor, write_config};
 use obscure_core::sysproxy::SysProxy;
@@ -234,12 +234,10 @@ impl ConnectionManager {
     // -- profiles -----------------------------------------------------------
 
     fn load_profiles(&self) {
-        let (profiles, backup) = Profiles::load_or_recover(&paths::profiles_file());
-        if backup.is_some() {
-            self.imp()
-                .startup_warning
-                .replace(Some(profiles_recovered_message()));
-        }
+        let (profiles, problem) = Profiles::load_or_recover(&paths::profiles_file());
+        self.imp()
+            .startup_warning
+            .replace(problem.as_ref().map(load_problem_message));
         *self.imp().profiles.borrow_mut() = profiles;
         self.sync_from_profiles();
         self.resolve_countries();
@@ -1490,8 +1488,16 @@ fn helper_path() -> std::path::PathBuf {
     installed
 }
 
-fn profiles_recovered_message() -> String {
-    gettext(
-        "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty.",
-    )
+fn load_problem_message(problem: &LoadProblem) -> String {
+    match problem {
+        LoadProblem::MovedAside(_) => gettext(
+            "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty.",
+        ),
+        LoadProblem::EntriesDropped(_) => gettext(
+            "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file.",
+        ),
+        LoadProblem::NotSaving => gettext(
+            "Not all saved servers could be read and no copy could be made. Changes made now will not be saved.",
+        ),
+    }
 }

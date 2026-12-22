@@ -520,6 +520,14 @@ msgstr "Yhteys epäonnistui"
 msgid "Your saved servers could not be read. A copy was kept next to the settings file and the list starts empty."
 msgstr "Tallennettuja palvelimia ei voitu lukea. Kopio säilytettiin asetustiedoston vieressä, ja luettelo alkaa tyhjänä."
 
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Some saved servers could not be read and were left out. A copy of the full list was kept next to the settings file."
+msgstr "Joitakin tallennettuja palvelimia ei voitu lukea, ja ne jätettiin pois. Koko luettelon kopio säilytettiin asetustiedoston vieressä."
+
+#: crates/obscure-app/src/connection.rs:1472
+msgid "Not all saved servers could be read and no copy could be made. Changes made now will not be saved."
+msgstr "Kaikkia tallennettuja palvelimia ei voitu lukea eikä kopiota voitu tehdä. Nyt tehtyjä muutoksia ei tallenneta."
+
 #: crates/obscure-app/src/humanize.rs:9
 msgid "This kind of link is not supported yet: %s"
 msgstr "Tätä linkkityyppiä ei vielä tueta: %s"
