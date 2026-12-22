@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -25,7 +26,7 @@ fn non_utf8_path_refused_cleanly() {
 }
 
 #[test]
-fn grant_needs_pkexec() {
+fn grant_needs_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let core = std::fs::canonicalize(dir.path())
         .unwrap()
@@ -33,6 +34,10 @@ fn grant_needs_pkexec() {
     std::fs::create_dir_all(&core).unwrap();
     let xray = core.join("xray");
     std::fs::write(&xray, b"x").unwrap();
+    std::fs::set_permissions(&xray, std::fs::Permissions::from_mode(0o700)).unwrap();
     let error = refusal(&xray, None);
     assert!(error.contains("PKEXEC_UID"), "{error}");
+    let other = xray.metadata().unwrap().uid() + 1;
+    let error = refusal(&xray, Some(&other.to_string()));
+    assert!(error.contains("requesting user"), "{error}");
 }
