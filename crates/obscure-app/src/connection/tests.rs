@@ -233,7 +233,7 @@ fn notifications(m: &ConnectionManager) -> std::rc::Rc<RefCell<Vec<String>>> {
     let told = std::rc::Rc::<RefCell<Vec<String>>>::default();
     let list = told.clone();
     m.connect_local("notification", false, move |values| {
-        list.borrow_mut().push(values[2].get().unwrap());
+        list.borrow_mut().push(values[3].get().unwrap());
         None
     });
     told
@@ -642,6 +642,19 @@ fn stuck_proxy_is_told_and_retried() {
         // At the next start of the program, and with any other mode.
         assert!(!m.recover_from_crash());
         assert_eq!(m.take_startup_warning(), Some(stuck_proxy_message()));
+        // A failure right after it is one more notification.
+        let ids = std::rc::Rc::<RefCell<Vec<String>>>::default();
+        let list = ids.clone();
+        m.connect_local("notification", false, move |values| {
+            list.borrow_mut().push(values[1].get().unwrap());
+            None
+        });
+        t.mark("refused-1001", true);
+        m.connect();
+        until(5, || idle(&m)).await;
+        assert_eq!(*ids.borrow(), ["stuck-proxy", "connection-state"]);
+        t.mark("refused-1001", false);
+
         t.lock_kde(false);
         m.set_apply_mode_from_ui("local_only");
         m.connect();

@@ -294,6 +294,7 @@ impl ObscureApplication {
             "notification",
             false,
             glib::closure_local!(move |_m: ConnectionManager,
+                                       id: String,
                                        title: String,
                                        body: String,
                                        important: bool| {
@@ -307,7 +308,7 @@ impl ObscureApplication {
                 notification.set_body(Some(&body));
                 notification.set_icon(&gio::ThemedIcon::new(APP_ID));
                 notification.set_default_action("app.activate-window");
-                app.send_notification(Some("connection-state"), &notification);
+                app.send_notification(Some(&id), &notification);
             }),
         );
         let activate = gio::ActionEntry::builder("activate-window")

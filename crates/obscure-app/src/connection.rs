@@ -48,6 +48,9 @@ const AUTOMATIC_GRACE: Duration = Duration::from_millis(500);
 /// How many of the fastest servers Automatic asks for an answer.
 const AUTOMATIC_CANDIDATES: usize = 3;
 
+/// The notification on whether there is a connection.
+const STATE_NOTE: &str = "connection-state";
+
 /// Leaves room for a slow first handshake with the server.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// The same while there is another server to try.
@@ -303,9 +306,10 @@ mod imp {
                     glib::subclass::Signal::builder("access-event")
                         .param_types([AccessEventBox::static_type()])
                         .build(),
-                    // Something worth a desktop notification: (title, body, important).
+                    // Something worth a desktop notification: (id, title, body, important).
                     glib::subclass::Signal::builder("notification")
                         .param_types([
+                            String::static_type(),
                             String::static_type(),
                             String::static_type(),
                             bool::static_type(),
@@ -361,6 +365,7 @@ impl ConnectionManager {
             tracing::error!("cannot save profiles: {e}");
             if !failed_before {
                 self.report_failure(
+                    "failed-save",
                     &gettext("Could not read or write Obscure's files."),
                     gettext("Changes not saved. They will be lost when you quit."),
                 );
@@ -368,11 +373,12 @@ impl ConnectionManager {
         }
     }
 
-    /// Tells the user, also when the window is hidden.
-    fn report_failure(&self, title: &str, message: String) {
+    /// Tells the user, also when the window is hidden. The notification replaces
+    /// the last one with this `id`.
+    fn report_failure(&self, id: &str, title: &str, message: String) {
         self.imp().last_error.replace(Some(message.clone()));
         self.emit_by_name::<()>("failed", &[]);
-        self.emit_by_name::<()>("notification", &[&title, &message, &true]);
+        self.emit_by_name::<()>("notification", &[&id, &title, &message, &true]);
     }
 
     /// Brings the list models and derived properties up to date with `profiles`.
@@ -1277,7 +1283,7 @@ impl ConnectionManager {
                 } else {
                     let msg = error_message(&err);
                     self.finish_session(msg.clone());
-                    self.report_failure(&gettext("Connection failed"), msg);
+                    self.report_failure(STATE_NOTE, &gettext("Connection failed"), msg);
                 }
             }
             UiEvent::Progress(Progress::Done { version }) => {
@@ -1292,7 +1298,11 @@ impl ConnectionManager {
                     self.imp().wish.get(),
                     Wish::Reconnected | Wish::ConnectedAnew
                 ) {
-                    self.report_failure(&gettext("Disconnected"), stuck_proxy_message());
+                    self.report_failure(
+                        "stuck-proxy",
+                        &gettext("Disconnected"),
+                        stuck_proxy_message(),
+                    );
                 }
             }
             // Sent before the session heard that it has to end.
@@ -1335,7 +1345,12 @@ impl ConnectionManager {
                     self.set_status_text(direct_traffic_message());
                     self.emit_by_name::<()>(
                         "notification",
-                        &[&gettext("Disconnected"), &direct_traffic_message(), &false],
+                        &[
+                            &STATE_NOTE,
+                            &gettext("Disconnected"),
+                            &direct_traffic_message(),
+                            &false,
+                        ],
                     );
                 }
             }
@@ -1384,12 +1399,22 @@ impl ConnectionManager {
                 if notify && proxy_applied {
                     self.emit_by_name::<()>(
                         "notification",
-                        &[&gettext("Connected"), &self.selected_name(), &false],
+                        &[
+                            &STATE_NOTE,
+                            &gettext("Connected"),
+                            &self.selected_name(),
+                            &false,
+                        ],
                     );
                 } else if notify {
                     self.emit_by_name::<()>(
                         "notification",
-                        &[&gettext("Connected"), &self.status_text(), &true],
+                        &[
+                            &STATE_NOTE,
+                            &gettext("Connected"),
+                            &self.status_text(),
+                            &true,
+                        ],
                     );
                 }
             }
