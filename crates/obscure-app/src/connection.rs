@@ -1528,14 +1528,15 @@ fn core_supervisor() -> Supervisor {
         .with_pid_file(paths::data_dir().join("xray.pid"))
 }
 
-/// Installed helper if present, otherwise the one from the build tree.
+/// Installed helper if present, otherwise, for development, the one from the
+/// build tree. A release never runs that one as root.
 fn helper_path() -> std::path::PathBuf {
     let installed = std::path::Path::new(crate::config::LIBEXECDIR).join("obscure-helper");
     if installed.exists() {
         return installed;
     }
     let build = std::path::Path::new(crate::config::BUILD_HELPER);
-    if !crate::config::BUILD_HELPER.is_empty() && build.exists() {
+    if crate::config::PROFILE == "development" && build.exists() {
         return build.to_path_buf();
     }
     installed
