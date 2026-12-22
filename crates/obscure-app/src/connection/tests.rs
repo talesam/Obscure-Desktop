@@ -16,6 +16,8 @@ const FAKE_CORE: &str = r#"#!/bin/bash
 exec -a "$0" python3 -c '
 import json, os, signal, socket, sys, threading
 signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+# Ends by itself when a failed test leaves it behind.
+signal.alarm(120)
 home = os.path.dirname(sys.argv[2])
 config = json.load(open(sys.argv[1]))
 with open(home + "/starts", "a") as starts:
