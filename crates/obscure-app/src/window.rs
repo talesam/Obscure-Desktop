@@ -7,7 +7,7 @@ use obscure_core::links::looks_like_link;
 use obscure_core::sysproxy::env_snippet;
 
 use crate::config::APP_ID;
-use crate::connection::ConnectionManager;
+use crate::connection::{ConnectionManager, stuck_proxy_message};
 use crate::humanize::error_message;
 use crate::import_dialog::{ImportDialog, ServersBox};
 use crate::log_dialog::LogDialog;
@@ -53,6 +53,8 @@ mod imp {
         pub traffic_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub progress_bar: TemplateChild<gtk::ProgressBar>,
+        #[template_child]
+        pub add_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub connect_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -112,6 +114,8 @@ mod imp {
         fn on_back_to_automatic(&self, _banner: &adw::Banner) {
             if let Some(toast) = drop_custom_config(self.obj().manager()) {
                 self.toast_overlay.add_toast(toast);
+                // The banner goes away with the focus.
+                self.connect_button.grab_focus();
             }
         }
 
@@ -141,6 +145,12 @@ mod imp {
 
         #[template_callback]
         fn on_test_all_clicked(&self, _b: &gtk::Button) {
+            // The button goes insensitive during the test; the results come up
+            // in the list.
+            if self.obj().gets_focus_visible() {
+                self.servers_list
+                    .child_focus(gtk::DirectionType::TabForward);
+            }
             self.obj().manager().test_all_latency();
         }
 
@@ -304,6 +314,7 @@ impl ObscureWindow {
                     glib::spawn_future_local(async move {
                         match read_up_to(&file, MAX_IMPORT_FILE).await {
                             Ok(Some(bytes)) => {
+                                win.hide_failure(Failure::File);
                                 win.show_import_dialog(Some(&String::from_utf8_lossy(&bytes)));
                             }
                             Ok(None) => win.show_failure(Failure::File, &file_too_large_message()),
@@ -317,7 +328,6 @@ impl ObscureWindow {
                         }
                     });
                 }
-                                win.hide_failure(Failure::File);
             ),
         );
     }
@@ -518,6 +528,11 @@ impl ObscureWindow {
             .transform_to(|_, has: bool| Some(if has { "main" } else { "empty" }))
             .sync_create()
             .build();
+        imp.stack.connect_visible_child_notify(clone!(
+            #[weak(rename_to = win)]
+            self,
+            move |_| win.focus_page()
+        ));
         m.bind_property("apply_mode", &*imp.mode_group, "active-name")
             .sync_create()
             .build();
@@ -558,6 +573,16 @@ impl ObscureWindow {
             ),
         );
 
+        m.connect_closure(
+            "proxy-settled",
+            false,
+            glib::closure_local!(
+                #[weak(rename_to = win)]
+                self,
+                move |_m: ConnectionManager| win.hide_failure(Failure::StuckProxy)
+            ),
+        );
+
         if let Some(msg) = m.take_startup_warning() {
             self.show_connection_failure(&msg);
         }
@@ -573,16 +598,6 @@ impl ObscureWindow {
         );
         imp.subscriptions_list.bind_model(
             Some(m.subscriptions()),
-        m.connect_closure(
-            "proxy-settled",
-            false,
-            glib::closure_local!(
-                #[weak(rename_to = win)]
-                self,
-                move |_m: ConnectionManager| win.hide_failure(Failure::StuckProxy)
-            ),
-        );
-
             clone!(
                 #[weak(rename_to = win)]
                 self,
@@ -713,28 +728,18 @@ impl ObscureWindow {
     }
 
     fn confirm_remove_subscription(&self, id: &str, name: &str) {
-        let dialog = adw::AlertDialog::builder()
-            .heading(gettext("Remove “%s” and all its servers?").replace("%s", name))
-            .body(gettext(
-                "You can add the subscription again later by pasting its address.",
-            ))
-            .build();
-        dialog.add_responses(&[
-            ("cancel", &gettext("Cancel")),
-            ("remove", &gettext("Remove")),
-        ]);
-        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
         let id = id.to_owned();
-        dialog.connect_response(
-            Some("remove"),
+        confirm(
+            self,
+            &gettext("Remove “%s” and all its servers?").replace("%s", name),
+            &gettext("You can add the subscription again later by pasting its address."),
+            &gettext("Remove"),
             clone!(
                 #[weak(rename_to = win)]
                 self,
-                move |_, _| win.manager().remove_subscription(&id)
+                move || win.manager().remove_subscription(&id)
             ),
         );
-        dialog.present(Some(self));
     }
 
     fn update_connect_button(&self, m: &ConnectionManager) {
@@ -885,27 +890,37 @@ impl ObscureWindow {
 
     fn confirm_remove(&self, id: &str, name: &str) {
         tracing::debug!("confirm removal of {id}");
-        let dialog = adw::AlertDialog::builder()
-            .heading(gettext("Remove “%s”?").replace("%s", name))
-            .body(gettext("You can add it again later by pasting its link."))
-            .build();
-        dialog.add_responses(&[
-            ("cancel", &gettext("Cancel")),
-            ("remove", &gettext("Remove")),
-        ]);
-        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
         let id = id.to_owned();
-        dialog.connect_response(
-            Some("remove"),
+        confirm(
+            self,
+            &gettext("Remove “%s”?").replace("%s", name),
+            &gettext("You can add it again later by pasting its link."),
+            &gettext("Remove"),
             clone!(
                 #[weak(rename_to = win)]
                 self,
-                move |_, _| win.manager().remove_server(&id)
+                move || win.manager().remove_server(&id)
             ),
         );
-        dialog.present(Some(self));
     }
+}
+
+/// Asks before `proceed` does what cannot be undone. Enter cancels.
+pub fn confirm(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    body: &str,
+    action: &str,
+    proceed: impl Fn() + 'static,
+) {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+    dialog.add_responses(&[("cancel", &gettext("Cancel")), ("proceed", action)]);
+    dialog.set_response_appearance("proceed", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    // In a narrow window the first button from the top has it otherwise.
+    dialog.set_focus(dialog.default_widget().as_ref());
+    dialog.connect_response(Some("proceed"), move |_, _| proceed());
+    dialog.present(Some(parent));
 }
 
 fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {

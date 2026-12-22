@@ -10,7 +10,8 @@ use obscure_core::paths;
 use obscure_core::supervisor::{Supervisor, write_config};
 
 use crate::connection::ConnectionManager;
-use crate::window::drop_custom_config;
+use crate::humanize::override_port_message;
+use crate::window::{confirm, drop_custom_config};
 
 mod imp {
     use super::*;
@@ -32,6 +33,10 @@ mod imp {
         pub buffer: TemplateChild<gtk::TextBuffer>,
         #[template_child]
         pub result_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub result_scroller: TemplateChild<gtk::ScrolledWindow>,
+        /// The engine is looking at the text.
+        pub checking: std::cell::Cell<bool>,
         pub manager: std::cell::OnceCell<ConnectionManager>,
     }
 
@@ -89,6 +94,8 @@ mod imp {
                 }
             ));
             self.toast_overlay.add_toast(toast);
+            // The button that had the focus cannot keep it.
+            obj.child_focus(gtk::DirectionType::TabForward);
         }
 
         #[template_callback]
@@ -118,6 +125,17 @@ impl JsonDialog {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         imp.manager.set(manager.clone()).expect("set once");
+        // The engine gives the reason last.
+        imp.result_scroller
+            .vadjustment()
+            .connect_upper_notify(|position| {
+                // Its layout is still going on.
+                glib::idle_add_local_once(clone!(
+                    #[weak]
+                    position,
+                    move || position.set_value(position.upper())
+                ));
+            });
         manager
             .bind_property("custom_config", &*imp.reset_button, "sensitive")
             .sync_create()
@@ -140,29 +158,23 @@ impl JsonDialog {
         imp.apply_button.set_sensitive(json.is_some());
         imp.buffer.set_text(&json.unwrap_or_default());
         imp.buffer.set_modified(false);
-        imp.result_label.set_visible(false);
+        imp.result_scroller.set_visible(false);
     }
 
     fn confirm_discard(&self) {
-        let dialog = adw::AlertDialog::builder()
-            .heading(gettext("Discard your changes?"))
-            .body(gettext("The configuration you edited was not put to use."))
-            .build();
-        dialog.add_responses(&[
-            ("cancel", &gettext("Cancel")),
-            ("discard", &gettext("Discard")),
-        ]);
-        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.connect_response(
-            Some("discard"),
+        confirm(
+            self,
+            &gettext("Discard your changes?"),
+            &gettext("The configuration you edited was not put to use."),
+            &gettext("Discard"),
             clone!(
                 #[weak(rename_to = editor)]
                 self,
-                move |_, _| editor.force_close()
+                move || {
+                    editor.force_close();
+                }
             ),
         );
-        dialog.present(Some(self));
     }
 
     fn text(&self) -> String {
@@ -176,7 +188,7 @@ impl JsonDialog {
         label.remove_css_class("error");
         label.remove_css_class("success");
         label.add_css_class(if is_error { "error" } else { "success" });
-        label.set_visible(true);
+        self.imp().result_scroller.set_visible(true);
     }
 
     /// Runs `xray run -test` on the text; on success and `apply`, stores it.
@@ -196,15 +208,14 @@ impl JsonDialog {
         let Some(m) = imp.manager.get() else { return };
         let port = m.profiles().local_port;
         if !listens_on(&value, port) {
-            self.show_result(
-                &gettext("The configuration needs an inbound on 127.0.0.1 port %s, the local port in Preferences.")
-                    .replace("%s", &port.to_string()),
-                true,
-            );
+            self.show_result(&override_port_message(port), true);
             return;
         }
-        imp.validate_button.set_sensitive(false);
-        imp.apply_button.set_sensitive(false);
+        // The buttons stay sensitive, or the one in use would lose the focus.
+        if imp.checking.replace(true) {
+            return;
+        }
+        imp.result_scroller.set_visible(false);
         let core_dir = paths::core_dir();
         let task = crate::runtime::runtime().spawn(async move {
             let path = paths::cache_dir().join("config-check.json");
@@ -218,10 +229,9 @@ impl JsonDialog {
             #[weak(rename_to = dialog)]
             self,
             async move {
-                let imp = dialog.imp();
-                imp.validate_button.set_sensitive(true);
-                imp.apply_button.set_sensitive(true);
-                match task.await {
+                let checked = task.await;
+                dialog.imp().checking.set(false);
+                match checked {
                     Ok(Ok(())) => {
                         if apply {
                             dialog.apply(text);

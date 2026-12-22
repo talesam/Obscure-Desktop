@@ -84,19 +84,26 @@ template $ObscureJsonDialog: Adw.Dialog {
               }
             }
 
-            Label result_label {
-              wrap: true;
-              wrap-mode: word_char;
-              xalign: 0;
-              margin-start: 12;
-              margin-end: 12;
-              margin-top: 6;
-              margin-bottom: 6;
+            ScrolledWindow result_scroller {
+              hscrollbar-policy: never;
+              propagate-natural-height: true;
+              max-content-height: 110;
               visible: false;
 
-              styles [
-                "caption",
-              ]
+              Label result_label {
+                selectable: true;
+                wrap: true;
+                wrap-mode: word_char;
+                xalign: 0;
+                margin-start: 12;
+                margin-end: 12;
+                margin-top: 6;
+                margin-bottom: 6;
+
+                styles [
+                  "caption",
+                ]
+              }
             }
           };
         }
