@@ -230,33 +230,28 @@ pub fn outbound(server: &Server) -> Value {
     let mut out = json!({ "tag": "proxy" });
     match (&server.protocol, &server.auth) {
         (Protocol::Vless, Auth::Vless { uuid, flow }) => {
-            let mut user = json!({ "id": uuid, "encryption": "none" });
+            let mut settings = json!({ "address": server.address, "port": server.port,
+                "id": uuid, "encryption": "none" });
             if let Some(flow) = flow {
-                user["flow"] = json!(flow);
+                settings["flow"] = json!(flow);
             }
             out["protocol"] = json!("vless");
-            out["settings"] = json!({ "vnext": [ { "address": server.address, "port": server.port, "users": [ user ] } ] });
+            out["settings"] = settings;
         }
-        (
-            Protocol::Vmess,
-            Auth::Vmess {
-                uuid,
-                alter_id,
-                security,
-            },
-        ) => {
+        (Protocol::Vmess, Auth::Vmess { uuid, security, .. }) => {
             out["protocol"] = json!("vmess");
-            out["settings"] = json!({ "vnext": [ { "address": server.address, "port": server.port,
-                "users": [ { "id": uuid, "alterId": alter_id, "security": security } ] } ] });
+            out["settings"] = json!({ "address": server.address, "port": server.port,
+                "id": uuid, "security": security });
         }
         (Protocol::Trojan, Auth::Trojan { password }) => {
             out["protocol"] = json!("trojan");
-            out["settings"] = json!({ "servers": [ { "address": server.address, "port": server.port, "password": password } ] });
+            out["settings"] =
+                json!({ "address": server.address, "port": server.port, "password": password });
         }
         (Protocol::Shadowsocks, Auth::Shadowsocks { method, password }) => {
             out["protocol"] = json!("shadowsocks");
-            out["settings"] = json!({ "servers": [ { "address": server.address, "port": server.port,
-                "method": method, "password": password } ] });
+            out["settings"] = json!({ "address": server.address, "port": server.port,
+                "method": method, "password": password });
         }
         (
             Protocol::Wireguard,
@@ -296,11 +291,12 @@ pub fn outbound(server: &Server) -> Value {
             } else {
                 "http"
             });
-            let mut srv = json!({ "address": server.address, "port": server.port });
+            let mut settings = json!({ "address": server.address, "port": server.port });
             if let Some(u) = user {
-                srv["users"] = json!([ { "user": u, "pass": pass.clone().unwrap_or_default() } ]);
+                settings["user"] = json!(u);
+                settings["pass"] = json!(pass.clone().unwrap_or_default());
             }
-            out["settings"] = json!({ "servers": [ srv ] });
+            out["settings"] = settings;
         }
         _ => {
             // Only reachable through a hand-edited profile (`Profiles::load`
@@ -483,10 +479,10 @@ mod tests {
         let o = outbound(&s);
         assert_eq!(o["protocol"], "vless");
         assert_eq!(
-            o["settings"]["vnext"][0]["users"][0]["flow"],
-            "xtls-rprx-vision"
+            o["settings"],
+            json!({ "address": "example.org", "port": 443, "id": UUID,
+                "encryption": "none", "flow": "xtls-rprx-vision" })
         );
-        assert_eq!(o["settings"]["vnext"][0]["users"][0]["encryption"], "none");
         assert_eq!(o["streamSettings"]["network"], "tcp");
         assert_eq!(o["streamSettings"]["security"], "reality");
         let r = &o["streamSettings"]["realitySettings"];
@@ -714,7 +710,7 @@ mod tests {
         let socks = parse_link("socks://u:p@s.example:1080#S").unwrap();
         let o = outbound(&socks);
         assert_eq!(o["protocol"], "socks");
-        assert_eq!(o["settings"]["servers"][0]["users"][0]["user"], "u");
+        assert_eq!(o["settings"]["user"], "u");
     }
 
     #[test]
@@ -722,10 +718,7 @@ mod tests {
         let ss = parse_link("ss://2022-blake3-aes-128-gcm:key@h.example:8388#S").unwrap();
         let o = outbound(&ss);
         assert_eq!(o["protocol"], "shadowsocks");
-        assert_eq!(
-            o["settings"]["servers"][0]["method"],
-            "2022-blake3-aes-128-gcm"
-        );
+        assert_eq!(o["settings"]["method"], "2022-blake3-aes-128-gcm");
 
         let vm = parse_link(&format!(
             "vmess://{UUID}@h.example:443?type=grpc&serviceName=g&mode=multi&security=tls"
@@ -824,7 +817,7 @@ mod tests {
     #[test]
     fn no_uot_and_no_allow_insecure_keys() {
         let ss = parse_link("ss://2022-blake3-aes-128-gcm:key@h.example:8388#S").unwrap();
-        assert!(outbound(&ss)["settings"]["servers"][0].get("uot").is_none());
+        assert!(outbound(&ss)["settings"].get("uot").is_none());
         for flag in ["", "&allowInsecure=1"] {
             let s =
                 parse_link(&format!("vless://{UUID}@h.example:443?security=tls{flag}")).unwrap();

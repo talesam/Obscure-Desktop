@@ -28,7 +28,10 @@ fn is_inherent_warning(line: &str) -> bool {
         "The feature Shadowsocks ",
     ];
     (FEATURES.iter().any(|f| line.contains(f)) && line.contains("is deprecated"))
-        || line.contains("proxy/wireguard: Using kernel TUN")
+        || line.contains("proxy/wireguard: Using ")
+        // The successor is a `freedom` outbound with a `firewall` block rule:
+        // a core that does not know the key would let the traffic out.
+        || line.contains(r#"feature "blackhole" outbound is deprecated"#)
 }
 
 #[test]
