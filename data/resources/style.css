@@ -57,6 +57,11 @@ statuspage.obscure-hero .icon {
 .obscure-out-direct { color: #9a9996; }
 .obscure-out-block { color: #e01b24; }
 
+/* A row without a flag keeps the space of one, so the names stay in line. */
+.obscure-has-flags .obscure-flag {
+  min-width: 1.5em;
+}
+
 .obscure-flag {
   font-family: "Noto Color Emoji", "Twemoji", emoji;
 }

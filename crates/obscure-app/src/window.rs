@@ -740,15 +740,16 @@ impl ObscureWindow {
             .css_classes(["obscure-flag"])
             .build();
         let update_flag = clone!(
+            #[weak(rename_to = list)]
+            self.imp().servers_list,
             #[weak]
             flag,
-            move |s: &ServerObject| match s.flag() {
-                Some(f) => {
-                    flag.set_label(&f);
-                    flag.set_tooltip_text(Some(&s.country()));
-                    flag.set_visible(true);
+            move |s: &ServerObject| {
+                let emoji = s.flag();
+                if emoji.is_some() {
+                    list.add_css_class("obscure-has-flags");
                 }
-                None => flag.set_visible(false),
+                flag.set_label(&emoji.unwrap_or_default());
             }
         );
         server.connect_country_notify(update_flag.clone());
