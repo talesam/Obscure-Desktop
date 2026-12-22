@@ -75,6 +75,13 @@ mod imp {
             self.obj().handle_termination_signals();
             self.obj().setup_tray();
             self.obj().follow_background_policy();
+            // The tray holds the app, which a window closed for good ends. One
+            // that stays in the background is only hidden.
+            self.obj().connect_window_removed(|app, _| {
+                if app.windows().is_empty() {
+                    app.quit();
+                }
+            });
             self.obj().setup_notifications();
             self.obj().setup_global_shortcut();
             self.first_activation.set(true);
@@ -311,13 +318,6 @@ impl ObscureApplication {
                 app.send_notification(Some(&id), &notification);
             }),
         );
-        let activate = gio::ActionEntry::builder("activate-window")
-            .activate(|app: &Self, _, _| app.activate())
-            .build();
-        self.add_action_entries([activate]);
-    }
-
-    /// When running from the meson build tree (development profile, not
         self.manager().connect_closure(
             "proxy-settled",
             false,
@@ -327,6 +327,13 @@ impl ObscureApplication {
                 move |_m: ConnectionManager| app.withdraw_notification(STUCK_PROXY_NOTE)
             ),
         );
+        let activate = gio::ActionEntry::builder("activate-window")
+            .activate(|app: &Self, _, _| app.activate())
+            .build();
+        self.add_action_entries([activate]);
+    }
+
+    /// When running from the meson build tree (development profile, not
     /// installed) the icons are not in the icon theme; add build/data/icons
     /// as an unthemed search path so the app icon still shows up.
     fn setup_uninstalled_icons(&self) {
