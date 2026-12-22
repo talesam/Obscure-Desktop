@@ -53,6 +53,8 @@ enum UiEvent {
     /// must not notify the user again.
     Connected {
         first: bool,
+        /// `false` when the desktop refused the system proxy.
+        proxy_applied: bool,
     },
     Starting,
     AwaitingPermission,
@@ -1090,20 +1092,31 @@ impl ConnectionManager {
             UiEvent::AwaitingPermission => {
                 self.set_status_text(gettext("Waiting for your permission…"));
             }
-            UiEvent::Connected { first } => {
+            UiEvent::Connected {
+                first,
+                proxy_applied,
+            } => {
                 self.set_progress_visible(false);
                 self.set_busy(false);
                 self.set_connected(true);
                 let mode = self.imp().profiles.borrow().apply_mode;
                 self.set_status_text(match mode {
+                    _ if !proxy_applied => gettext(
+                        "Could not change the system proxy. The local connection is still available.",
+                    ),
                     ApplyMode::SystemProxy => gettext("Connected · system proxy active"),
                     ApplyMode::LocalOnly => gettext("Connected · local proxy only"),
                     ApplyMode::Tunnel => gettext("Connected · all traffic through the tunnel"),
                 });
-                if first {
+                if first && proxy_applied {
                     self.emit_by_name::<()>(
                         "notification",
                         &[&gettext("Connected"), &self.selected_name(), &false],
+                    );
+                } else if first {
+                    self.emit_by_name::<()>(
+                        "notification",
+                        &[&gettext("Connected"), &self.status_text(), &true],
                     );
                 }
             }
@@ -1247,12 +1260,17 @@ async fn actor(
     };
     // Outside the cancellable setup: dropping `apply` halfway would leave its
     // writes racing with the restore.
+    let mut proxy_applied = true;
     if system_proxy && let Err(e) = sysproxy.apply(params.local_port).await {
-        // Not fatal: the local proxy works; tell the user via the log.
+        // Not fatal: the local proxy works.
         tracing::warn!("system proxy not applied: {e}");
         send(UiEvent::Log(format!("system proxy not applied: {e}")));
+        proxy_applied = false;
     }
-    send(UiEvent::Connected { first: true });
+    send(UiEvent::Connected {
+        first: true,
+        proxy_applied,
+    });
 
     let mut stats = StatsClient::new(api_port).ok();
     let mut meter = RateMeter::default();
@@ -1290,7 +1308,7 @@ async fn actor(
                             core = c;
                             started_at = tokio::time::Instant::now();
                             meter = RateMeter::default();
-                            send(UiEvent::Connected { first: false });
+                            send(UiEvent::Connected { first: false, proxy_applied });
                         }
                         Err(e) => break Err(e),
                     }
