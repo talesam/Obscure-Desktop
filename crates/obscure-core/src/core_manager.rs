@@ -759,6 +759,7 @@ impl CoreManager {
     }
 
     async fn fetch_geo(&self, name: &'static str) -> Result<()> {
+        remove_legacy_temps(&self.dir);
         create_private_dir(&self.dir)?;
         let url = format!("{}/{name}", self.geo_base);
         let sum = self.small_text(&format!("{url}.sha256sum")).await?;
@@ -1586,7 +1587,14 @@ mod tests {
         ])
         .await;
         let mgr = mgr.with_geo_base(&good);
+        // Left by a download that a kill interrupted.
+        let leftover = dir.path().join(".geoip.dat.4000000.0.tmp");
+        let old = SystemTime::now() - 2 * STALE_TEMP_AGE;
+        std::fs::File::create(&leftover)
+            .and_then(|f| f.set_modified(old))
+            .unwrap();
         assert_eq!(mgr.ensure_installed(|_| {}).await.unwrap(), "v26.9.9");
+        assert!(!leftover.exists());
         assert_eq!(
             std::fs::read(dir.path().join("geosite.dat")).unwrap(),
             b"daily"
