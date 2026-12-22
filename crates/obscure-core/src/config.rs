@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use serde_json::{Value, json};
 
-use crate::links::{Auth, Protocol, Security, Server, Transport, xhttp_extra_object};
+use crate::links::{Auth, Protocol, Security, Server, Transport, split_list, xhttp_extra_object};
 use crate::profile::{RoutePreset, RouteRule, RuleTarget};
 
 /// TUN interface name created in tunnel mode.
@@ -317,10 +317,29 @@ pub fn outbound(server: &Server) -> Value {
 fn stream_settings(server: &Server) -> Value {
     let mut ss = json!({});
     match &server.transport {
-        Transport::Tcp { header_type } => {
+        Transport::Tcp {
+            header_type,
+            path,
+            host,
+        } => {
             ss["network"] = json!("tcp");
             if let Some(h) = header_type {
-                ss["tcpSettings"] = json!({ "header": { "type": h } });
+                let mut header = json!({ "type": h });
+                let paths = split_list(path.as_deref().unwrap_or_default());
+                if !paths.is_empty() {
+                    header["request"]["path"] = json!(paths);
+                }
+                let hosts = split_list(host.as_deref().unwrap_or_default());
+                if !hosts.is_empty() {
+                    // Naming one header replaces all of Xray's defaults.
+                    header["request"]["headers"] = json!({
+                        "Host": hosts,
+                        "Accept-Encoding": ["gzip, deflate"],
+                        "Connection": ["keep-alive"],
+                        "Pragma": ["no-cache"],
+                    });
+                }
+                ss["tcpSettings"] = json!({ "header": header });
             }
         }
         Transport::Ws { path, host } => {
@@ -858,5 +877,41 @@ mod tests {
                 .get("mldsa65Verify")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn tcp_http_header_carries_request() {
+        let url = parse_link(&format!(
+            "vless://{UUID}@h.example:80?type=tcp&headerType=http&host=a.example,b.example&path=%2Fp#H"
+        ))
+        .unwrap();
+        let json = parse_link(&format!(
+            "vmess://{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                format!(
+                    r#"{{"add":"h.example","port":80,"id":"{UUID}","net":"tcp","type":"http","host":"a.example,b.example","path":"/p"}}"#
+                )
+            )
+        ))
+        .unwrap();
+        for s in [url, json] {
+            for s in [parse_link(&crate::links::to_link(&s)).unwrap(), s] {
+                let ss = stream_settings(&s);
+                let header = &ss["tcpSettings"]["header"];
+                assert_eq!(header["type"], "http");
+                assert_eq!(header["request"]["path"], json!(["/p"]));
+                assert_eq!(
+                    header["request"]["headers"]["Host"],
+                    json!(["a.example", "b.example"])
+                );
+            }
+        }
+        // Without the header, `host` and `path` mean nothing to TCP.
+        let plain = parse_link(&format!(
+            "vless://{UUID}@h.example:80?type=tcp&host=a.example&path=%2Fp"
+        ))
+        .unwrap();
+        assert!(stream_settings(&plain)["tcpSettings"].is_null());
     }
 }

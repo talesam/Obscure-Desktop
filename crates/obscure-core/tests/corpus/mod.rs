@@ -65,6 +65,9 @@ pub fn links() -> Vec<String> {
         ),
         format!("vless://{UUID}@t.example:80?type=tcp&headerType=http&security=none#TCP%20http"),
         format!(
+            "vless://{UUID}@t.example:80?type=tcp&headerType=http&host=a.example,b.example&path=%2Fp&security=none#TCP%20http%20host"
+        ),
+        format!(
             "vless://{UUID}@p.example:443?security=tls&sni=p.example&pcs={CERT_SHA256}&vcn=real.example#Pinned"
         ),
         format!(
@@ -80,6 +83,9 @@ pub fn links() -> Vec<String> {
         )),
         vmess_json(&format!(
             r#"{{"v":2,"ps":"VMess nulls","add":"vm2.example","port":8080,"id":"{UUID}","aid":0,"scy":null,"net":"tcp","type":null,"host":null,"path":null,"tls":null,"sni":null,"alpn":null,"fp":null}}"#
+        )),
+        vmess_json(&format!(
+            r#"{{"ps":"VMess TCP http","add":"vh.example","port":80,"id":"{UUID}","net":"tcp","type":"http","host":"cdn.example","path":"/"}}"#
         )),
         vmess_json(&format!(
             r#"{{"ps":"VMess gRPC","add":"vg.example","port":"443","id":"{UUID}","net":"grpc","type":"multi","path":"grpcsvc","tls":"tls","alpn":["h2"]}}"#

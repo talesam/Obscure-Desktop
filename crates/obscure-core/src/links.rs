@@ -105,6 +105,12 @@ pub enum Transport {
         /// `http` enables the HTTP obfuscation header.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         header_type: Option<String>,
+        /// Comma-separated paths and hosts of the HTTP header; only set
+        /// together with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Ws {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +151,23 @@ pub enum Transport {
 }
 
 impl Transport {
+    const PLAIN_TCP: Self = Self::Tcp {
+        header_type: None,
+        path: None,
+        host: None,
+    };
+
+    fn tcp(header_type: Option<String>, path: Option<String>, host: Option<String>) -> Self {
+        let http = header_type
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case("http"));
+        Self::Tcp {
+            header_type,
+            path: path.filter(|_| http),
+            host: host.filter(|_| http),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Transport::Tcp { .. } => "TCP",
@@ -434,7 +457,7 @@ fn parse_query(query: &str) -> HashMap<String, String> {
 }
 
 /// Splits a comma-separated list (`alpn=h2,http/1.1`), dropping empty items.
-fn split_list(s: &str) -> Vec<String> {
+pub(crate) fn split_list(s: &str) -> Vec<String> {
     s.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -505,7 +528,7 @@ fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
             seed: opt(q, "seed"),
             header_type,
         },
-        "tcp" | "raw" => Transport::Tcp { header_type },
+        "tcp" | "raw" => Transport::tcp(header_type, opt(q, "path"), opt(q, "host")),
         other => return Err(unsupported_transport(other)),
     })
 }
@@ -558,7 +581,15 @@ fn add(params: &mut Vec<(String, String)>, k: &str, v: &Option<String>) {
 fn push_transport_params(t: &Transport, params: &mut Vec<(String, String)>) {
     params.push(("type".into(), t.link_type().into()));
     match t {
-        Transport::Tcp { header_type } => add(params, "headerType", header_type),
+        Transport::Tcp {
+            header_type,
+            path,
+            host,
+        } => {
+            add(params, "headerType", header_type);
+            add(params, "path", path);
+            add(params, "host", host);
+        }
         Transport::Ws { path, host } | Transport::HttpUpgrade { path, host } => {
             add(params, "path", path);
             add(params, "host", host);
@@ -842,7 +873,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
             seed: non_empty(&j.path),
             header_type,
         },
-        "" | "tcp" | "raw" => Transport::Tcp { header_type },
+        "" | "tcp" | "raw" => Transport::tcp(header_type, non_empty(&j.path), non_empty(&j.host)),
         other => return Err(unsupported_transport(other)),
     };
     let security = match j.tls.trim().to_ascii_lowercase().as_str() {
@@ -900,7 +931,11 @@ fn vmess_link(server: &Server, uuid: &str, alter_id: u32, security: &str) -> Str
         return build_url_like("vmess", uuid, server, params);
     }
     let (net, host, path, header_type) = match &server.transport {
-        Transport::Tcp { header_type } => ("tcp", None, None, header_type.clone()),
+        Transport::Tcp {
+            header_type,
+            path,
+            host,
+        } => ("tcp", host.clone(), path.clone(), header_type.clone()),
         Transport::Ws { path, host } => ("ws", host.clone(), path.clone(), None),
         Transport::Grpc { service_name, mode } => {
             ("grpc", None, service_name.clone(), mode.clone())
@@ -1027,7 +1062,7 @@ fn parse_shadowsocks_sip002(link: &str) -> Result<Server> {
             method: method.to_owned(),
             password: password.to_owned(),
         },
-        transport: Transport::Tcp { header_type: None },
+        transport: Transport::PLAIN_TCP,
         security: Security::None,
     })
 }
@@ -1073,7 +1108,7 @@ fn parse_wireguard(link: &str) -> Result<Server> {
             reserved,
             mtu: opt(&p.query, "mtu").and_then(|m| m.parse().ok()),
         },
-        transport: Transport::Tcp { header_type: None },
+        transport: Transport::PLAIN_TCP,
         security: Security::None,
     })
 }
@@ -1109,7 +1144,7 @@ fn parse_socks(link: &str) -> Result<Server> {
         address: p.host.clone(),
         port: p.port,
         auth: Auth::UserPass { user, pass },
-        transport: Transport::Tcp { header_type: None },
+        transport: Transport::PLAIN_TCP,
         security: security_from_query(&p.query, false)?,
     })
 }
@@ -1271,7 +1306,7 @@ mod tests {
                 flow: Some("xtls-rprx-vision".into())
             }
         );
-        assert_eq!(s.transport, Transport::Tcp { header_type: None });
+        assert_eq!(s.transport, Transport::PLAIN_TCP);
         assert_eq!(
             s.security,
             Security::Reality {
@@ -1538,7 +1573,7 @@ mod tests {
         }
         for t in ["tcp", "raw", "TCP"] {
             let s = parse_link(&format!("vless://{UUID}@h.example:443?type={t}")).unwrap();
-            assert_eq!(s.transport, Transport::Tcp { header_type: None });
+            assert_eq!(s.transport, Transport::PLAIN_TCP);
         }
         for net in ["h2", "quic"] {
             let json = format!(r#"{{"add":"h.example","port":443,"id":"{UUID}","net":"{net}"}}"#);
@@ -1547,7 +1582,7 @@ mod tests {
         }
         let json = format!(r#"{{"add":"h.example","port":443,"id":"{UUID}"}}"#);
         let s = parse_link(&format!("vmess://{}", STANDARD.encode(json))).unwrap();
-        assert_eq!(s.transport, Transport::Tcp { header_type: None });
+        assert_eq!(s.transport, Transport::PLAIN_TCP);
     }
 
     #[test]
@@ -1642,7 +1677,7 @@ mod tests {
                 security: "auto".into()
             }
         );
-        assert_eq!(s.transport, Transport::Tcp { header_type: None });
+        assert_eq!(s.transport, Transport::PLAIN_TCP);
         assert_eq!(s.security, Security::None);
 
         let s = vmess(&format!(
