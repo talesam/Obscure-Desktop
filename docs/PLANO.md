@@ -46,7 +46,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "time
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }; serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }  # + rustls 0.23 com provider ring (evita aws-lc/cmake)
-tonic = "0.14"; prost = "0.14"           # gRPC StatsService do Xray (build: tonic-build)
+tonic = "0.14"; prost = "0.14"           # gRPC StatsService do Xray (mensagens escritas à mão em stats.rs)
 url = "2"; base64 = "0.22"; percent-encoding = "2"; uuid = "1"
 tracing = "0.1"; tracing-subscriber = "0.3"
 gettext-rs = { version = "0.8", features = ["gettext-system"] }
@@ -152,7 +152,7 @@ Obscure-Desktop/
 - Download da release mais nova entre as 10 últimas de `https://api.github.com/repos/XTLS/Xray-core/releases` → asset `Xray-linux-64.zip` (x86_64) / `Xray-linux-arm64-v8a.zip` (aarch64) + `.dgst`. Verificar SHA-256 antes de extrair.
 - Geo: `Loyalsoldier/v2ray-rules-dat` (`geoip.dat`, `geosite.dat`, releases diárias) via `releases/latest/download/…` + `.sha256sum`. Checagem 1×/dia.
 - Execução: `xray run -c <config>` com `XRAY_LOCATION_ASSET` apontando para o dir de dados. Validação prévia com `xray run -test`. Stdout/stderr lidos em stream para o painel de log.
-- gRPC: `api.listen = 127.0.0.1:<porta aleatória>` com `StatsService` (+ `LoggerService`). Protos vendorizados de `app/stats/command/command.proto` e dependências (`common/serial/typed_message.proto`), compilados com `tonic-build`. Contadores `outbound>>>proxy>>>traffic>>>uplink|downlink`.
+- gRPC: `api.listen = 127.0.0.1:<porta aleatória>` com `StatsService`. As duas mensagens usadas são escritas à mão em `stats.rs`, sem `.proto` nem `tonic-build`. Contadores `outbound>>>proxy>>>traffic>>>uplink|downlink`.
 
 ### 3.4 Config gerada (modo proxy, padrão)
 - Inbound `mixed` em `127.0.0.1:2080` (porta configurável), `udp: true`, sniffing `http,tls,quic`.
@@ -190,8 +190,7 @@ Suporte de protocolos (fase 1): **VLESS** (raw/ws/grpc/xhttp/httpupgrade; tls/re
 
 ### 3.8 Latência
 - Teste rápido: TCP handshake até `host:port` (ms), colorido verde < 150, amarelo < 400, vermelho acima; sem tocar no Xray.
-- Teste real (opcional, "Testar conexão"): sobe instância temporária do Xray com inbound socks em porta aleatória e faz `HEAD https://www.gstatic.com/generate_204` via `reqwest::Proxy`.
-- "Testar todos" com concorrência limitada (8; 64 no Automático, que para 500 ms depois da primeira resposta e pergunta a até 3 servidores, do ping mais rápido ao mais lento), ordenação por resultado, "Auto: melhor servidor" como perfil virtual.
+- "Testar todos" com concorrência limitada (8; 64 no Automático, que para 500 ms depois da primeira resposta e pergunta a até 3 servidores, do ping mais rápido ao mais lento), "Auto: melhor servidor" como perfil virtual.
 
 ### 3.9 Tray, autostart, notificações
 - Tray via `ksni` (SNI), **opcional** e desligado se não houver host SNI (GNOME sem extensão). Ícone espelha estado; menu: Conectar/Desconectar, trocar servidor, Sair.
