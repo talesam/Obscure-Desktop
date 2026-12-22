@@ -18,6 +18,10 @@ pub fn sync(store: &gio::ListStore, wanted: &[glib::Object]) {
         let object = &wanted[at];
         if store.item(position).as_ref() == Some(object) {
             at += 1;
+        } else if store.item(position + 1).as_ref() == Some(object) {
+            // The current one goes further down.
+            store.remove(position);
+            at += 1;
         } else if kept.contains(object) {
             if let Some(from) = store.find(object) {
                 store.remove(from);
@@ -70,6 +74,8 @@ mod tests {
             ("abcdef", "acdf", 2),
             ("abcdef", "xacyf", 3),
             ("abcdef", "abfcde", 1),
+            ("abcdef", "acdefb", 1),
+            ("abcdef", "bcafed", 3),
             ("", "abc", 0),
             ("abc", "", 3),
             ("abc", "xyz", 3),
