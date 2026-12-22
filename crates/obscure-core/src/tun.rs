@@ -2,6 +2,8 @@
 //! needs to open a TUN device, and can it have them at all (a `nosuid`
 //! mount ignores file capabilities)?
 
+use std::ffi::{CString, c_char, c_void};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,40 +15,59 @@ pub enum CapStatus {
     Granted,
     /// Missing or incomplete capabilities.
     Missing,
-    /// Could not determine (no `getcap`, unreadable file…).
+    /// Could not determine (missing or unreadable file…).
     Unknown,
 }
 
-/// Reads the file capabilities of `xray` with `getcap`.
-pub fn capabilities(xray: &Path) -> CapStatus {
-    let Ok(out) = Command::new("getcap").arg(xray).output() else {
-        return CapStatus::Unknown;
-    };
-    if !out.status.success() {
-        return CapStatus::Unknown;
-    }
-    parse_getcap(&String::from_utf8_lossy(&out.stdout))
+unsafe extern "C" {
+    fn getxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize)
+    -> isize;
 }
 
-/// Parses `getcap` output such as
-/// `/path/xray cap_net_bind_service,cap_net_admin,cap_net_raw=ep`.
-pub fn parse_getcap(output: &str) -> CapStatus {
-    let line = output.trim();
-    if line.is_empty() {
-        return CapStatus::Missing;
+/// Reads the file capabilities of `xray`.
+pub fn capabilities(xray: &Path) -> CapStatus {
+    const ENODATA: i32 = 61;
+    let Ok(path) = CString::new(xray.as_os_str().as_bytes()) else {
+        return CapStatus::Unknown;
+    };
+    let mut raw = [0u8; 64];
+    // SAFETY: both strings are NUL-terminated and `raw` is writable for the
+    // length passed.
+    let len = unsafe {
+        getxattr(
+            path.as_ptr(),
+            c"security.capability".as_ptr(),
+            raw.as_mut_ptr().cast(),
+            raw.len(),
+        )
+    };
+    match usize::try_from(len) {
+        Ok(len) => parse_capability(&raw[..len]),
+        Err(_) if std::io::Error::last_os_error().raw_os_error() == Some(ENODATA) => {
+            CapStatus::Missing
+        }
+        Err(_) => CapStatus::Unknown,
     }
-    // Everything after the path; formats: "path cap=ep" or "path = cap+ep".
-    let caps = line
-        .rsplit(' ')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let has = |c: &str| caps.contains(c);
-    let effective = caps.contains("=ep") || caps.contains("+ep") || caps.contains("=eip");
-    if has("cap_net_admin") && has("cap_net_raw") && effective {
-        CapStatus::Granted
-    } else {
-        CapStatus::Missing
+}
+
+/// Reads a `vfs_cap_data` revision 2, the layout the helper writes. Revision
+/// 3 is only seen for a grant made in another user namespace, which the
+/// kernel ignores here.
+fn parse_capability(raw: &[u8]) -> CapStatus {
+    const REVISION_2_EFFECTIVE: u32 = 0x0200_0001;
+    const NET_ADMIN_AND_RAW: u32 = 1 << 12 | 1 << 13;
+    let word = |i: usize| {
+        raw.get(i..i + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    match (raw.len(), word(0), word(4)) {
+        (20, Some(REVISION_2_EFFECTIVE), Some(permitted))
+            if permitted & NET_ADMIN_AND_RAW == NET_ADMIN_AND_RAW =>
+        {
+            CapStatus::Granted
+        }
+        _ => CapStatus::Missing,
     }
 }
 
@@ -187,21 +208,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn getcap_parsing() {
-        assert_eq!(parse_getcap(""), CapStatus::Missing);
-        assert_eq!(
-            parse_getcap("/x/xray cap_net_bind_service,cap_net_admin,cap_net_raw=ep\n"),
-            CapStatus::Granted
-        );
-        assert_eq!(
-            parse_getcap("/x/xray = cap_net_admin,cap_net_raw+ep"),
-            CapStatus::Granted
-        );
-        assert_eq!(parse_getcap("/x/xray cap_net_admin=ep"), CapStatus::Missing);
-        assert_eq!(
-            parse_getcap("/x/xray cap_net_admin,cap_net_raw=p"),
-            CapStatus::Missing
-        );
+    fn capability_values() {
+        // What `setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep` writes.
+        let granted = [
+            1, 0, 0, 2, 0, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(parse_capability(&granted), CapStatus::Granted);
+        let with = |at: usize, byte: u8| {
+            let mut raw = granted;
+            raw[at] = byte;
+            raw
+        };
+        let mut other_namespace = with(3, 3).to_vec();
+        other_namespace.extend(1000u32.to_le_bytes());
+        for (case, raw) in [
+            ("no net_raw", with(5, 0x14).to_vec()),
+            ("no net_admin", with(5, 0x24).to_vec()),
+            ("not effective", with(0, 0).to_vec()),
+            ("another user namespace", other_namespace),
+            ("truncated", granted[..12].to_vec()),
+            ("empty", Vec::new()),
+        ] {
+            assert_eq!(parse_capability(&raw), CapStatus::Missing, "{case}");
+        }
+    }
+
+    #[test]
+    fn capability_status_of_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("xray");
+        assert_eq!(capabilities(&file), CapStatus::Unknown);
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(capabilities(&file), CapStatus::Missing);
     }
 
     #[test]
@@ -281,13 +319,5 @@ wlp2s0\t0044A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         let cmd = grant_command(Path::new("/h"), &home.join("obscure/core/xray"));
         let last = cmd.get_args().last().unwrap().to_owned();
         assert_eq!(Path::new(&last), core.join("xray"));
-    }
-
-    #[test]
-    fn real_binary_status_is_readable() {
-        let xray = crate::paths::core_dir().join("xray");
-        if xray.exists() {
-            assert_ne!(capabilities(&xray), CapStatus::Unknown);
-        }
     }
 }
