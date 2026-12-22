@@ -1495,6 +1495,8 @@ struct InternalPorts {
     api: u16,
     /// `None` with the user's own configuration, which has no such inbounds.
     probe: Option<[u16; TARGETS.len()]>,
+    /// Kept from other programs until the core listens.
+    _held: Vec<tokio::net::TcpSocket>,
 }
 
 /// At login the network may still be missing: the restart policy says how
@@ -1524,7 +1526,7 @@ async fn setup_with_patience(
 
 /// Writes the configuration of the session, with ports that are free now.
 fn write_session_config(params: &SessionParams) -> obscure_core::Result<InternalPorts> {
-    let [api, first, second] = free_ports()?;
+    let ([api, first, second], held) = free_ports()?;
     let mut probe = None;
     let config = match &params.config_override {
         Some(raw) => with_api(raw, api)?,
@@ -1543,7 +1545,11 @@ fn write_session_config(params: &SessionParams) -> obscure_core::Result<Internal
         }
     };
     write_config(&paths::runtime_config_file(), &config)?;
-    Ok(InternalPorts { api, probe })
+    Ok(InternalPorts {
+        api,
+        probe,
+        _held: held,
+    })
 }
 
 /// Installs or upgrades the core, gets tunnel permission and starts Xray.

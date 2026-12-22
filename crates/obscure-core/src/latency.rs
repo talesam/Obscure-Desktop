@@ -1,6 +1,9 @@
 //! Latency test: a TCP handshake with the server.
 
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
+
+use tokio::net::TcpSocket;
 
 use crate::error::{Error, Result};
 use crate::links::Server;
@@ -37,24 +40,29 @@ pub async fn tcp_ping(host: &str, port: u16, timeout: Duration) -> Result<u32> {
     }
 }
 
-/// Picks `N` different free TCP ports on localhost.
+/// Picks `N` different free TCP ports on localhost. While the second value
+/// lives, the system hands them to no one else, and a program told their
+/// numbers can listen on them.
 ///
 /// # Errors
 ///
 /// [`Error::Latency`] when no local port can be bound.
-pub fn free_ports<const N: usize>() -> Result<[u16; N]> {
+pub fn free_ports<const N: usize>() -> Result<([u16; N], Vec<TcpSocket>)> {
+    let bind = || {
+        let socket = TcpSocket::new_v4()?;
+        // Two sockets with this option share a port until one listens.
+        socket.set_reuseaddr(true)?;
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        Ok((socket.local_addr()?.port(), socket))
+    };
     let mut held = Vec::with_capacity(N);
     let mut ports = [0; N];
     for port in &mut ports {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| Error::Latency(e.to_string()))?;
-        *port = listener
-            .local_addr()
-            .map_err(|e| Error::Latency(e.to_string()))?
-            .port();
-        held.push(listener);
+        let (number, socket) = bind().map_err(|e: std::io::Error| Error::Latency(e.to_string()))?;
+        *port = number;
+        held.push(socket);
     }
-    Ok(ports)
+    Ok((ports, held))
 }
 
 /// Runs [`tcp_ping`] for many servers with bounded concurrency, handing each
@@ -125,6 +133,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Latency(_)));
+    }
+
+    #[tokio::test]
+    async fn free_port_waits_for_its_listener() {
+        let ([port], held) = free_ports().unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await;
+        assert!(listener.is_ok());
+        drop(held);
+        assert!(
+            tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_ok()
+        );
     }
 
     fn server(port: u16) -> Server {

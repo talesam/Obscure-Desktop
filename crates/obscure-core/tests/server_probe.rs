@@ -86,7 +86,7 @@ fn to_internet(port: u16) -> Value {
 async fn only_server_decides_answer() {
     let Some(dir) = xray_dir() else { return };
     let (internet_port, asked) = internet().await;
-    let [server_port, local, first, second] = free_ports().unwrap();
+    let ([server_port, local, first, second], _held) = free_ports().unwrap();
     let server = start(
         &dir,
         "server.json",
@@ -149,7 +149,7 @@ async fn trojan_web_fallback_is_no_answer() {
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         }
     });
-    let [server_port, good, bad, first, second, third, fourth] = free_ports().unwrap();
+    let ([server_port, good, bad, first, second, third, fourth], _held) = free_ports().unwrap();
     let server = start(
         &dir,
         "server.json",

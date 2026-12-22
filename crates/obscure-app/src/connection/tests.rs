@@ -107,7 +107,9 @@ impl Fixture {
             .unwrap();
         self.server_answers(true);
 
-        let [local_port] = free_ports().unwrap();
+        let ([local_port], held) = free_ports().unwrap();
+        // Until the test ends, so no other one gets it.
+        std::mem::forget(held);
         let mut profiles = Profiles::default();
         profiles.apply_mode = ApplyMode::LocalOnly;
         profiles.local_port = local_port;
