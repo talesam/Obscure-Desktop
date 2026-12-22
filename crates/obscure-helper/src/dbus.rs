@@ -3,6 +3,7 @@
 //! an unprivileged client (including a Flatpak) can ask for the grant and
 //! the desktop shows the usual authentication dialog.
 
+use tokio::sync::watch;
 use zbus::{interface, message::Header, zvariant::Value};
 
 pub const BUS_NAME: &str = "io.github.talesam.Obscure.Helper";
@@ -14,7 +15,24 @@ const ACTION_ID: &str = "io.github.talesam.Obscure.grant-tun";
 const IDLE_EXIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Helper {
-    activity: std::sync::Arc<tokio::sync::Notify>,
+    calls: watch::Sender<usize>,
+}
+
+/// Counts a call as in flight until dropped; one may wait minutes for a
+/// password.
+struct InFlight(watch::Sender<usize>);
+
+impl InFlight {
+    fn new(calls: &watch::Sender<usize>) -> Self {
+        calls.send_modify(|n| *n += 1);
+        Self(calls.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 #[interface(name = "io.github.talesam.Obscure.Helper")]
@@ -27,6 +45,7 @@ impl Helper {
         #[zbus(connection)] connection: &zbus::Connection,
         path: String,
     ) -> zbus::fdo::Result<String> {
+        let _in_flight = InFlight::new(&self.calls);
         // First: the path is shown in the authentication dialog.
         crate::validate::check_layout(std::path::Path::new(&path))
             .map_err(zbus::fdo::Error::InvalidArgs)?;
@@ -34,7 +53,6 @@ impl Helper {
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
             .to_owned();
-        self.activity.notify_one();
         let failed = |e: String| zbus::fdo::Error::Failed(e);
         // Only the caller's own Xray binary may receive capabilities.
         let uid = zbus::fdo::DBusProxy::new(connection)
@@ -113,7 +131,7 @@ fn decide(authorized: bool, challenge: bool) -> zbus::fdo::Result<()> {
 /// Runs the service on the system bus until SIGTERM/SIGINT.
 pub fn serve() -> Result<(), String> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+    let calls = watch::Sender::new(0);
     rt.block_on(async {
         let _conn = zbus::connection::Builder::system()
             .map_err(|e| e.to_string())?
@@ -122,7 +140,7 @@ pub fn serve() -> Result<(), String> {
             .serve_at(
                 OBJECT_PATH,
                 Helper {
-                    activity: activity.clone(),
+                    calls: calls.clone(),
                 },
             )
             .map_err(|e| e.to_string())?
@@ -135,18 +153,23 @@ pub fn serve() -> Result<(), String> {
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
-            _ = wait_idle(&activity, IDLE_EXIT) => eprintln!("obscure-helper: idle, exiting"),
+            _ = wait_idle(calls.subscribe(), IDLE_EXIT) => eprintln!("obscure-helper: idle, exiting"),
         }
         Ok(())
     })
 }
 
-/// Resolves once `idle` passes without a notification on `activity`.
-async fn wait_idle(activity: &tokio::sync::Notify, idle: std::time::Duration) {
-    while tokio::time::timeout(idle, activity.notified())
-        .await
-        .is_ok()
-    {}
+/// Resolves once no call was in flight for `idle`.
+async fn wait_idle(mut calls: watch::Receiver<usize>, idle: std::time::Duration) {
+    loop {
+        // Fails only without a sender, and then no call can arrive.
+        if calls.wait_for(|n| *n == 0).await.is_err() {
+            return;
+        }
+        if tokio::time::timeout(idle, calls.changed()).await.is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -169,18 +192,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_timer_restarts_on_activity() {
-        let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+    async fn idle_time_starts_after_the_last_call() {
+        let calls = watch::Sender::new(0);
         let started = tokio::time::Instant::now();
-        let a = activity.clone();
+        let receiver = calls.subscribe();
         tokio::spawn(async move {
-            for _ in 0..3 {
-                tokio::time::sleep(Duration::from_secs(40)).await;
-                a.notify_one();
-            }
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            // Two overlapping calls, the longer one waiting for a password.
+            let slow = InFlight::new(&calls);
+            drop(InFlight::new(&calls));
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            drop(slow);
+            std::future::pending::<()>().await;
         });
-        wait_idle(&activity, Duration::from_secs(60)).await;
-        // Three calls 40 s apart, then 60 s of silence.
-        assert_eq!(started.elapsed().as_secs(), 180);
+        wait_idle(receiver, IDLE_EXIT).await;
+        assert_eq!(started.elapsed().as_secs(), 40 + 300 + 60);
     }
 }
