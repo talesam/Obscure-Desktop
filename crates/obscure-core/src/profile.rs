@@ -369,10 +369,14 @@ impl Profiles {
         for sub in &mut self.subscriptions {
             sub.name = clean_name(&sub.name).unwrap_or_else(|| default_subscription_name(&sub.url));
         }
-        // Drop servers whose subscription no longer exists.
+        // Servers whose subscription no longer exists stand on their own.
         let ids: HashSet<&str> = self.subscriptions.iter().map(|s| s.id.as_str()).collect();
-        self.servers
-            .retain(|e| e.group.as_deref().is_none_or(|g| ids.contains(g)));
+        for entry in &mut self.servers {
+            if entry.group.as_deref().is_some_and(|g| !ids.contains(g)) {
+                entry.group = None;
+                entry.listed_name = None;
+            }
+        }
         if let Some(sel) = &self.selected
             && !self.servers.iter().any(|s| &s.id == sel)
         {
@@ -742,15 +746,20 @@ mod tests {
     }
 
     #[test]
-    fn orphan_group_servers_are_dropped_on_load() {
+    fn orphan_group_servers_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.json");
         let mut p = Profiles::default();
-        let id = p.add_subscription("https://x.example/s", &fetched(&[1]));
+        p.add_subscription("https://x.example/s", &fetched(&[1, 2]));
+        p.selected = Some(p.servers[1].id.clone());
+        assert!(p.rename(&p.servers[1].id.clone(), "Mine"));
         p.subscriptions.clear();
         p.save(&path).unwrap();
         let loaded = Profiles::load(&path).unwrap();
-        assert!(loaded.servers.is_empty(), "servers of {id} should be gone");
+        assert_eq!(ids(&loaded), ids(&p));
+        assert_eq!(loaded.selected, p.selected);
+        assert_eq!(loaded.servers[1].server.name, "Mine");
+        assert!(loaded.servers.iter().all(|e| e.group.is_none()));
     }
 
     fn sample(n: u16) -> Server {
