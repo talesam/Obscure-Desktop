@@ -22,6 +22,8 @@ mod imp {
     #[template(resource = "/io/github/talesam/Obscure/ui/window.ui")]
     pub struct ObscureWindow {
         #[template_child]
+        pub custom_config_banner: TemplateChild<adw::Banner>,
+        #[template_child]
         pub failure_banner: TemplateChild<adw::Banner>,
         #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
@@ -96,6 +98,11 @@ mod imp {
 
     #[gtk::template_callbacks]
     impl ObscureWindow {
+        #[template_callback]
+        fn on_back_to_automatic(&self, _banner: &adw::Banner) {
+            self.obj().drop_custom_config();
+        }
+
         #[template_callback]
         fn on_failure_closed(&self, banner: &adw::Banner) {
             banner.set_revealed(false);
@@ -398,6 +405,27 @@ impl ObscureWindow {
         self.imp().toast_overlay.add_toast(plain_toast(text));
     }
 
+    /// Goes back to the generated configuration; a toast can undo it.
+    fn drop_custom_config(&self) {
+        let Some(json) = self.manager().set_config_override(None) else {
+            return;
+        };
+        let toast = plain_toast(&gettext("Back to the automatic configuration."));
+        toast.set_button_label(Some(&gettext("Undo")));
+        toast.set_timeout(20);
+        toast.connect_button_clicked(clone!(
+            #[weak(rename_to = win)]
+            self,
+            move |_| {
+                // One set after that wins.
+                if !win.manager().custom_config() {
+                    win.manager().set_config_override(Some(json.clone()));
+                }
+            }
+        ));
+        self.imp().toast_overlay.add_toast(toast);
+    }
+
     /// Shows `text` whole until the person closes it.
     fn show_failure(&self, text: &str) {
         let banner = &self.imp().failure_banner;
@@ -534,6 +562,9 @@ impl ObscureWindow {
                 move |item| win.build_subscription_row(item)
             ),
         );
+        m.bind_property("custom_config", &*imp.custom_config_banner, "revealed")
+            .sync_create()
+            .build();
         m.bind_property("has_subscriptions", &*imp.subscriptions_group, "visible")
             .sync_create()
             .build();

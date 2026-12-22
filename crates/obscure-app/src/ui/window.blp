@@ -36,6 +36,13 @@ template $ObscureWindow: Adw.ApplicationWindow {
     }
 
     [top]
+    Adw.Banner custom_config_banner {
+      title: _("A custom configuration is in use instead of the chosen server.");
+      button-label: _("Back to Automatic");
+      button-clicked => $on_back_to_automatic() swapped;
+    }
+
+    [top]
     Adw.Banner failure_banner {
       use-markup: false;
       button-label: _("Close");

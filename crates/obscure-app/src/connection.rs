@@ -149,6 +149,9 @@ mod imp {
         pub testing: Cell<bool>,
         #[property(get, set)]
         pub has_subscriptions: Cell<bool>,
+        /// A custom configuration replaces the selected server.
+        #[property(get, set)]
+        pub custom_config: Cell<bool>,
         /// Flag emoji of the selected server ("" when unknown).
         #[property(get, set)]
         pub selected_flag: RefCell<String>,
@@ -189,6 +192,7 @@ mod imp {
                 auto_select: Cell::new(false),
                 testing: Cell::new(false),
                 has_subscriptions: Cell::new(false),
+                custom_config: Cell::new(false),
                 selected_flag: RefCell::new(String::new()),
                 profiles: RefCell::new(Profiles::default()),
                 servers: gio::ListStore::new::<ServerObject>(),
@@ -353,6 +357,7 @@ impl ConnectionManager {
         list_model::sync(&imp.subscriptions, &subscriptions);
         self.set_has_subscriptions(!subscriptions.is_empty());
 
+        self.set_custom_config(profiles.config_override.is_some());
         self.set_has_servers(!profiles.servers.is_empty());
         self.set_selected_name(
             profiles
@@ -439,17 +444,20 @@ impl ConnectionManager {
         }
     }
 
-    pub fn set_config_override(&self, json: Option<String>) {
-        let changed = {
+    /// Returns the configuration in force until now.
+    pub fn set_config_override(&self, json: Option<String>) -> Option<String> {
+        let custom = json.is_some();
+        let (previous, changed) = {
             let mut p = self.imp().profiles.borrow_mut();
             let changed = p.config_override != json;
-            p.config_override = json;
-            changed
+            (std::mem::replace(&mut p.config_override, json), changed)
         };
         if changed {
             self.save_profiles();
+            self.set_custom_config(custom);
             self.reconnect();
         }
+        previous
     }
 
     /// Updates connection settings from Preferences. Reconnects if needed.
