@@ -1,5 +1,7 @@
 //! Dialog to add servers by pasting share links.
 
+use std::collections::HashSet;
+
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gettextrs::{gettext, ngettext};
@@ -26,6 +28,8 @@ mod imp {
         pub qr_image_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub qr_screen_button: TemplateChild<gtk::Button>,
+        /// Subscription addresses that now share the text with other links.
+        pub subscriptions: std::cell::RefCell<Vec<String>>,
     }
 
     #[glib::object_subclass]
@@ -50,20 +54,21 @@ mod imp {
         fn on_import_clicked(&self, _button: &gtk::Button) {
             let obj = self.obj();
             let text = obj.text();
-            if let Some(url) = subscription_url_in(&text) {
-                obj.emit_by_name::<()>("subscription-url", &[&url]);
-                obj.close();
-                return;
-            }
+            let subscriptions = obj.subscription_urls(&text);
             let (servers, failed) = parse_many(&text);
-            if servers.is_empty() {
+            if servers.is_empty() && subscriptions.is_empty() {
                 obj.show_hint(&gettext("No valid link found."));
                 return;
             }
             if !failed.is_empty() {
                 tracing::warn!("{} link(s) ignored while importing", failed.len());
             }
-            obj.emit_by_name::<()>("servers-parsed", &[&ServersBox(servers)]);
+            for url in subscriptions {
+                obj.emit_by_name::<()>("subscription-url", &[&url]);
+            }
+            if !servers.is_empty() {
+                obj.emit_by_name::<()>("servers-parsed", &[&ServersBox(servers)]);
+            }
             obj.close();
         }
 
@@ -221,6 +226,36 @@ impl ImportDialog {
         d
     }
 
+    /// Adds `text` to what the dialog already holds.
+    pub fn add_text(&self, text: &str) {
+        let current = self.text();
+        self.imp().subscriptions.borrow_mut().extend(
+            [current.as_str(), text]
+                .into_iter()
+                .filter_map(subscription_url_in),
+        );
+        let held: HashSet<&str> = current.lines().map(str::trim).collect();
+        let new = text.lines().filter(|line| !held.contains(line.trim()));
+        let lines: Vec<&str> = current.lines().chain(new).collect();
+        self.set_text(&lines.join("\n"));
+    }
+
+    /// The subscriptions in `text`. Among links, an address that nobody gave
+    /// on its own is most likely a comment.
+    fn subscription_urls(&self, text: &str) -> Vec<String> {
+        if let Some(url) = subscription_url_in(text) {
+            return vec![url];
+        }
+        let given = self.imp().subscriptions.borrow();
+        given
+            .iter()
+            .enumerate()
+            .filter(|(i, url)| !given[..*i].contains(url))
+            .filter(|(_, url)| text.lines().any(|line| line.trim() == url.as_str()))
+            .map(|(_, url)| url.clone())
+            .collect()
+    }
+
     fn text(&self) -> String {
         let buffer = self.imp().text_view.buffer();
         buffer
@@ -246,29 +281,30 @@ impl ImportDialog {
             imp.hint_label.set_visible(false);
             return;
         }
-        if subscription_url_in(&text).is_some() {
-            imp.import_button.set_sensitive(true);
-            self.show_hint(&gettext(
+        let (servers, failed) = parse_many(&text);
+        let mut hints = Vec::new();
+        if !self.subscription_urls(&text).is_empty() {
+            hints.push(gettext(
                 "Subscription address: the servers will be downloaded and kept up to date.",
             ));
-            return;
         }
-        let (servers, failed) = parse_many(&text);
-        imp.import_button.set_sensitive(!servers.is_empty());
-        let mut msg = if servers.is_empty() {
-            gettext("No valid link found.")
-        } else {
-            ngettext(
-                "%n server ready to add.",
-                "%n servers ready to add.",
-                servers.len() as u32,
-            )
-            .replace("%n", &servers.len().to_string())
-        };
+        if !servers.is_empty() {
+            hints.push(
+                ngettext(
+                    "%n server ready to add.",
+                    "%n servers ready to add.",
+                    servers.len() as u32,
+                )
+                .replace("%n", &servers.len().to_string()),
+            );
+        }
+        imp.import_button.set_sensitive(!hints.is_empty());
+        if hints.is_empty() {
+            hints.push(gettext("No valid link found."));
+        }
         if !failed.is_empty() {
-            msg.push(' ');
-            msg.push_str(
-                &ngettext(
+            hints.push(
+                ngettext(
                     "%n link could not be read.",
                     "%n links could not be read.",
                     failed.len() as u32,
@@ -276,7 +312,7 @@ impl ImportDialog {
                 .replace("%n", &failed.len().to_string()),
             );
         }
-        self.show_hint(&msg);
+        self.show_hint(&hints.join(" "));
     }
 }
 

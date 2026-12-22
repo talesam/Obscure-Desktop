@@ -350,6 +350,15 @@ impl ObscureWindow {
 
     fn show_import_dialog(&self, prefill: Option<&str>) {
         tracing::debug!("opening import dialog (prefilled: {})", prefill.is_some());
+        let open = self
+            .dialogs()
+            .iter::<adw::Dialog>()
+            .flatten()
+            .find_map(|dialog| dialog.downcast::<ImportDialog>().ok());
+        if let (Some(dialog), Some(text)) = (open, prefill) {
+            dialog.add_text(text);
+            return;
+        }
         let dialog = match prefill {
             Some(text) => ImportDialog::with_text(text),
             None => ImportDialog::new(),
