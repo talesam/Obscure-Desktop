@@ -9,8 +9,8 @@ use obscure_core::links::parse_link;
 use super::*;
 
 /// Stands for Xray: listens on every inbound of the configuration. The probe
-/// inbounds answer while the file `server-answers` exists next to it, and
-/// nothing listens while `stuck` does.
+/// inbounds answer while the file `server-answers` exists next to it. Nothing
+/// listens while `stuck` does, and it ends at once while `broken` does.
 const FAKE_CORE: &str = r#"#!/bin/bash
 [ "$2" = -test ] && exit 0
 exec -a "$0" python3 -c '
@@ -22,6 +22,8 @@ home = os.path.dirname(sys.argv[2])
 config = json.load(open(sys.argv[1]))
 with open(home + "/starts", "a") as starts:
     starts.write("%s\n" % config["outbounds"][0]["settings"]["port"])
+if os.path.exists(home + "/broken"):
+    sys.exit(1)
 if os.path.exists(home + "/stuck"):
     signal.pause()
 def greet(conn):
@@ -74,6 +76,13 @@ struct Fixture {
     home: PathBuf,
 }
 
+/// What the desktop does with its proxy; `auto` before the app touches it.
+fn desktop_proxy() -> String {
+    gio::Settings::new("org.gnome.system.proxy")
+        .string("mode")
+        .into()
+}
+
 impl Fixture {
     /// A manager with a server for each of `ports`, the first one selected.
     fn manager(&self, ports: &[u16]) -> ConnectionManager {
@@ -109,13 +118,28 @@ impl Fixture {
         ConnectionManager::new()
     }
 
+    /// As [`Fixture::manager`], for a desktop that has a proxy of its own.
+    fn system_proxy_manager(&self, ports: &[u16]) -> ConnectionManager {
+        gio::Settings::new("org.gnome.system.proxy")
+            .set_string("mode", "auto")
+            .unwrap();
+        let m = self.manager(ports);
+        m.set_apply_mode_from_ui("system_proxy");
+        m
+    }
+
     fn core(&self) -> PathBuf {
         self.home.join("data/obscure/core")
     }
 
     fn server_answers(&self, answers: bool) {
-        let mark = self.core().join("server-answers");
-        if answers {
+        self.mark("server-answers", answers);
+    }
+
+    /// See [`FAKE_CORE`].
+    fn mark(&self, name: &str, present: bool) {
+        let mark = self.core().join(name);
+        if present {
             std::fs::write(mark, "").unwrap();
         } else {
             std::fs::remove_file(mark).unwrap();
@@ -329,7 +353,7 @@ fn disconnect_during_core_restart() {
         let m = t.manager(&[1001]);
         m.connect();
         until(10, || m.connected()).await;
-        std::fs::write(t.core().join("stuck"), "").unwrap();
+        t.mark("stuck", true);
         t.kill_core();
         until(10, || t.starts().len() == 2).await;
         pause(500).await;
@@ -360,6 +384,103 @@ fn restart_leaves_taken_ports() {
         assert_eq!(taken.len(), TARGETS.len());
         until(10, || t.starts().len() == 2 && m.connected()).await;
         m.shutdown();
+    });
+}
+
+#[test]
+fn desktop_proxy_follows_connection() {
+    in_own_home("desktop_proxy_follows_connection", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        t.server_answers(false);
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        pause(500).await;
+        assert_eq!(desktop_proxy(), "auto");
+        t.server_answers(true);
+        until(10, || m.connected()).await;
+        assert_eq!(desktop_proxy(), "manual");
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn quick_restart_keeps_desktop_proxy() {
+    in_own_home("quick_restart_keeps_desktop_proxy", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        let told = notifications(&m);
+        t.kill_core();
+        let kept = || {
+            assert_eq!(desktop_proxy(), "manual");
+            t.starts().len() == 2 && m.connected()
+        };
+        until(10, kept).await;
+        assert_eq!(told.borrow().len(), 0, "{told:?}");
+        m.shutdown();
+        assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn failed_restart_frees_the_desktop() {
+    in_own_home("failed_restart_frees_the_desktop", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        let told = notifications(&m);
+        t.mark("broken", true);
+        t.kill_core();
+        until(10, || t.starts().len() == 2).await;
+        until(2, || desktop_proxy() == "auto").await;
+        until(1, || m.status_text() == direct_traffic_message()).await;
+        assert!(m.wanted() && !m.connected());
+        assert_eq!(*told.borrow(), [direct_traffic_message()]);
+        t.mark("broken", false);
+        until(10, || m.connected()).await;
+        assert_eq!(desktop_proxy(), "manual");
+        assert_eq!(told.borrow().len(), 2, "{told:?}");
+
+        // The same again, given up by the person this time.
+        t.mark("broken", true);
+        t.kill_core();
+        until(10, || desktop_proxy() == "auto").await;
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn lost_connection_frees_the_desktop() {
+    in_own_home("lost_connection_frees_the_desktop", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        t.mark("broken", true);
+        t.kill_core();
+        until(20, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
+        assert!(m.last_error().is_some());
+        assert_eq!(t.starts().len(), 4);
+    });
+}
+
+#[test]
+fn disconnect_in_first_restart_frees_the_desktop() {
+    in_own_home("disconnect_in_first_restart_frees_the_desktop", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        m.connect();
+        until(10, || m.connected()).await;
+        t.mark("stuck", true);
+        t.kill_core();
+        until(10, || t.starts().len() == 2).await;
+        assert_eq!(desktop_proxy(), "manual");
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(desktop_proxy(), "auto");
     });
 }
 

@@ -55,18 +55,20 @@ pub struct AccessEventBox(pub AccessEvent);
 enum UiEvent {
     Progress(Progress),
     Log(String),
-    /// Connected. `first` is false after an automatic core restart, which
-    /// must not notify the user again.
     Connected {
-        first: bool,
+        /// `false` after a restart the user did not hear of.
+        notify: bool,
         /// `false` when the desktop refused the system proxy.
         proxy_applied: bool,
     },
     /// The core is starting, or being asked whether the server answers.
     Starting,
     AwaitingPermission,
-    /// The core died and is being restarted (attempt number).
-    Restarting(u32),
+    /// The core died and is being restarted.
+    Restarting {
+        /// The desktop goes without us until then.
+        direct: bool,
+    },
     Traffic(TrafficSample),
     Disconnected,
     Failed(Error),
@@ -1134,12 +1136,19 @@ impl ConnectionManager {
                 // Handled above.
                 Progress::Done { .. } => {}
             },
-            UiEvent::Restarting(attempt) => {
+            UiEvent::Restarting { direct } => {
                 self.set_connected(false);
                 self.set_busy(true);
                 self.set_traffic_text(String::new());
-                self.set_status_text(gettext("Connecting…"));
-                self.push_log(format!("restarting core (attempt {attempt})"));
+                if !direct {
+                    self.set_status_text(gettext("Connecting…"));
+                } else if self.status_text() != direct_traffic_message() {
+                    self.set_status_text(direct_traffic_message());
+                    self.emit_by_name::<()>(
+                        "notification",
+                        &[&gettext("Disconnected"), &direct_traffic_message(), &false],
+                    );
+                }
             }
             UiEvent::Traffic(sample) => {
                 self.set_traffic_text(format!(
@@ -1154,7 +1163,7 @@ impl ConnectionManager {
                 self.set_status_text(gettext("Waiting for your permission…"));
             }
             UiEvent::Connected {
-                first,
+                notify,
                 proxy_applied,
             } => {
                 self.set_progress_visible(false);
@@ -1169,12 +1178,12 @@ impl ConnectionManager {
                     ApplyMode::LocalOnly => gettext("Connected · local proxy only"),
                     ApplyMode::Tunnel => gettext("Connected · all traffic through the tunnel"),
                 });
-                if first && proxy_applied {
+                if notify && proxy_applied {
                     self.emit_by_name::<()>(
                         "notification",
                         &[&gettext("Connected"), &self.selected_name(), &false],
                     );
-                } else if first {
+                } else if notify {
                     self.emit_by_name::<()>(
                         "notification",
                         &[&gettext("Connected"), &self.status_text(), &true],
@@ -1242,10 +1251,64 @@ fn str_to_mode(s: &str) -> Option<ApplyMode> {
 // ---------------------------------------------------------------------------
 // tokio side
 
-/// Owns the Xray process for one session. Ensures the core is installed,
-/// starts it, applies the system proxy, polls traffic stats, restarts the
-/// core with backoff if it dies, and always restores the system proxy on
-/// the way out.
+/// The proxy settings of the desktop during a session. Only the system proxy
+/// mode changes them.
+struct DesktopProxy<'a> {
+    settings: SysProxy,
+    /// `None` in the other modes.
+    port: Option<u16>,
+    on: bool,
+    ui: &'a async_channel::Sender<UiEvent>,
+}
+
+impl DesktopProxy<'_> {
+    /// Gives back what an earlier session left, so a failed connection never
+    /// leaves the desktop on a dead port and `turn_on` never saves our own
+    /// values as the user's.
+    async fn clear_leftovers(&mut self) {
+        self.turn_off().await;
+        let Some(port) = self.port else { return };
+        match self.settings.release_stray(port).await {
+            Ok(true) => self.log("leftover system proxy turned off".into()),
+            Ok(false) => {}
+            Err(e) => self.log(format!("cannot turn off the leftover system proxy: {e}")),
+        }
+    }
+
+    /// Returns `false` when the desktop refuses it, which is not fatal: the
+    /// local proxy works.
+    async fn turn_on(&mut self) -> bool {
+        let Some(port) = self.port else { return true };
+        if !self.on {
+            match self.settings.apply(port).await {
+                Ok(()) => self.on = true,
+                Err(e) => self.log(format!("system proxy not applied: {e}")),
+            }
+        }
+        self.on
+    }
+
+    /// Gives the desktop its own settings back. Returns `false` when it
+    /// refuses them.
+    async fn turn_off(&mut self) -> bool {
+        match self.settings.restore().await {
+            Ok(()) => self.on = false,
+            Err(e) => self.log(format!("restoring system proxy failed: {e}")),
+        }
+        !self.on
+    }
+
+    fn log(&self, line: String) {
+        tracing::warn!("{line}");
+        let _ = self.ui.send_blocking(UiEvent::Log(line));
+    }
+}
+
+/// Runs one session: connects, keeps the connection until it is told to stop
+/// or cannot any more, and leaves the desktop as it was.
+///
+/// The settings of the desktop change only between the parts that a stop can
+/// cancel: a change dropped halfway would race with the one that undoes it.
 async fn actor(
     params: SessionParams,
     user_agent: String,
@@ -1257,27 +1320,18 @@ async fn actor(
     };
     let manager = CoreManager::new(paths::core_dir(), &user_agent);
     let supervisor = core_supervisor();
-    let sysproxy = SysProxy::new(paths::state_file());
-    let system_proxy = params.apply_mode == ApplyMode::SystemProxy;
+    let mut proxy = DesktopProxy {
+        settings: SysProxy::new(paths::state_file()),
+        port: (params.apply_mode == ApplyMode::SystemProxy).then_some(params.local_port),
+        on: false,
+        ui: &ui,
+    };
+    proxy.clear_leftovers().await;
 
-    // Before the setup, so a failed connection never leaves the desktop on a
-    // dead port and `apply` never saves our own values as the user's.
-    if system_proxy {
-        restore_proxy(&sysproxy, &ui).await;
-        match sysproxy.release_stray(params.local_port).await {
-            Ok(true) => send(UiEvent::Log("leftover system proxy turned off".into())),
-            Ok(false) => {}
-            Err(e) => send(UiEvent::Log(format!(
-                "cannot turn off the leftover system proxy: {e}"
-            ))),
-        }
-    }
-
-    // Everything up to "connected" can be cancelled: dropping the future
-    // kills a half-started core (`kill_on_drop`) and the polkit prompt.
-    let setup = setup_with_patience(&params, &manager, &supervisor, &ui);
+    // Dropping the future kills a half-started core (`kill_on_drop`) and the
+    // polkit prompt.
     let ready = tokio::select! {
-        r = setup => r,
+        r = setup_with_patience(&params, &manager, &supervisor, &ui) => r,
         _ = cmds.recv() => {
             send(UiEvent::Disconnected);
             return;
@@ -1286,80 +1340,99 @@ async fn actor(
     // After the setup: in tunnel mode a download already running would lose its
     // connection to the route change. A failed setup needs the updates more.
     tokio::spawn(refresh_engine(manager, ui.downgrade()));
-    let Running { mut core, api_port } = match ready {
-        Ok(r) => r,
+    let mut running = match ready {
+        Ok(running) => running,
         Err(e) => {
             send(UiEvent::Failed(e));
             return;
         }
     };
-    // Only for a server that answers, and outside the cancellable setup:
-    // dropping `apply` halfway would leave its writes racing with the restore.
-    let mut proxy_applied = true;
-    if system_proxy && let Err(e) = sysproxy.apply(params.local_port).await {
-        // Not fatal: the local proxy works.
-        tracing::warn!("system proxy not applied: {e}");
-        send(UiEvent::Log(format!("system proxy not applied: {e}")));
-        proxy_applied = false;
-    }
-    send(UiEvent::Connected {
-        first: true,
-        proxy_applied,
-    });
 
-    let mut stats = StatsClient::new(api_port).ok();
-    let mut meter = RateMeter::default();
     let mut policy = RestartPolicy::default();
-    let mut started_at = tokio::time::Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut notify = true;
+    let outcome = 'session: loop {
+        let proxy_applied = proxy.turn_on().await;
+        send(UiEvent::Connected {
+            notify,
+            proxy_applied,
+        });
+        let connected_at = tokio::time::Instant::now();
+        let Some(mut failure) = watch_core(&mut running, &mut cmds, &ui).await else {
+            break Ok(());
+        };
+        if connected_at.elapsed() > Duration::from_secs(60) {
+            policy.reset();
+        }
+        // The desktop keeps the proxy for a first restart, usually over in a
+        // moment. After that it has to work without us.
+        let mut direct = false;
+        running = loop {
+            let Some(delay) = policy.next_delay() else {
+                break 'session Err(failure);
+            };
+            let reason = failure.to_string();
+            let reason = reason.lines().next().unwrap_or_default();
+            send(UiEvent::Log(format!(
+                "{reason} restarting in {delay:?} (attempt {})",
+                policy.attempts()
+            )));
+            send(UiEvent::Restarting { direct });
+            let restart = async {
+                tokio::time::sleep(delay).await;
+                start_core(&supervisor, &params, &ui).await
+            };
+            let restarted = tokio::select! {
+                r = restart => r,
+                _ = cmds.recv() => break 'session Ok(()),
+            };
+            match restarted {
+                Ok(running) => break running,
+                Err(e) => failure = e,
+            }
+            direct |= proxy.on && proxy.turn_off().await;
+        };
+        notify = direct;
+    };
 
-    let outcome = loop {
+    proxy.turn_off().await;
+    running.core.stop().await;
+    send(match outcome {
+        Ok(()) => UiEvent::Disconnected,
+        Err(e) => UiEvent::Failed(e),
+    });
+}
+
+/// Passes on what the core tells until it ends, which it returns, or until
+/// the session is told to stop.
+async fn watch_core(
+    running: &mut Running,
+    cmds: &mut tokio::sync::mpsc::Receiver<Cmd>,
+    ui: &async_channel::Sender<UiEvent>,
+) -> Option<Error> {
+    let core = &mut running.core;
+    let mut stats = StatsClient::new(running.api_port).ok();
+    let mut meter = RateMeter::default();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
         tokio::select! {
-            cmd = cmds.recv() => match cmd {
-                Some(Cmd::Stop) | None => break Ok(()),
-            },
-            Some(CoreEvent::Log(line)) = core.events.recv() => send(UiEvent::Log(line)),
+            _ = cmds.recv() => return None,
+            Some(CoreEvent::Log(line)) = core.events.recv() => {
+                let _ = ui.send_blocking(UiEvent::Log(line));
+            }
             _ = tick.tick() => {
                 if let Some(status) = core.check_exit() {
-                    if started_at.elapsed() > Duration::from_secs(60) {
-                        policy.reset();
-                    }
-                    let output = drain_log(&mut core, &ui);
-                    let crash = Error::CoreExited { status, output };
-                    let restarted = tokio::select! {
-                        r = restart_core(&supervisor, &params, &mut policy, crash, &ui) => r,
-                        _ = cmds.recv() => break Ok(()),
-                    };
-                    match restarted {
-                        Ok(running) => {
-                            core = running.core;
-                            stats = StatsClient::new(running.api_port).ok();
-                        }
-                        Err(e) => break Err(e),
-                    }
-                    started_at = tokio::time::Instant::now();
-                    meter = RateMeter::default();
-                    send(UiEvent::Connected { first: false, proxy_applied });
-                    continue;
+                    let output = drain_log(core, ui);
+                    return Some(Error::CoreExited { status, output });
                 }
                 // Bounded so a stuck stats call never delays Stop.
                 if let Some(client) = stats.as_mut()
                     && let Ok(Ok(traffic)) =
                         tokio::time::timeout(Duration::from_millis(800), client.proxy_traffic()).await
                 {
-                    send(UiEvent::Traffic(meter.update(traffic)));
+                    let _ = ui.send_blocking(UiEvent::Traffic(meter.update(traffic)));
                 }
             }
         }
-    };
-
-    if system_proxy {
-        restore_proxy(&sysproxy, &ui).await;
-    }
-    core.stop().await;
-    match outcome {
-        Ok(()) => send(UiEvent::Disconnected),
-        Err(e) => send(UiEvent::Failed(e)),
     }
 }
 
@@ -1564,28 +1637,6 @@ async fn wait_until_usable(
     }
 }
 
-/// Starts the core again after `failure`, until it works or `policy` gives up.
-async fn restart_core(
-    supervisor: &Supervisor,
-    params: &SessionParams,
-    policy: &mut RestartPolicy,
-    mut failure: Error,
-    ui: &async_channel::Sender<UiEvent>,
-) -> obscure_core::Result<Running> {
-    while let Some(delay) = policy.next_delay() {
-        let reason = failure.to_string();
-        let reason = reason.lines().next().unwrap_or_default();
-        let _ = ui.send_blocking(UiEvent::Log(format!("{reason} restarting in {delay:?}")));
-        let _ = ui.send_blocking(UiEvent::Restarting(policy.attempts()));
-        tokio::time::sleep(delay).await;
-        match start_core(supervisor, params, ui).await {
-            Ok(running) => return Ok(running),
-            Err(e) => failure = e,
-        }
-    }
-    Err(failure)
-}
-
 /// Passes on the lines of a core that is gone or about to be, and returns them.
 fn drain_log(core: &mut RunningCore, ui: &async_channel::Sender<UiEvent>) -> String {
     let mut output = Vec::new();
@@ -1607,14 +1658,6 @@ async fn fetch_subscription(url: String) -> Result<Fetched, Error> {
         Ok(Err(Error::Http(e))) if !e.is_timeout() => Err(Error::Subscription(e.to_string())),
         Ok(result) => result,
         Err(e) => Err(Error::Subscription(e.to_string())),
-    }
-}
-
-/// Restores the system proxy if a backup exists (no-op otherwise).
-async fn restore_proxy(sysproxy: &SysProxy, ui: &async_channel::Sender<UiEvent>) {
-    if let Err(e) = sysproxy.restore().await {
-        tracing::error!("restoring system proxy failed: {e}");
-        let _ = ui.send_blocking(UiEvent::Log(format!("restoring system proxy failed: {e}")));
     }
 }
 
@@ -1658,6 +1701,10 @@ fn helper_path() -> std::path::PathBuf {
         return build.to_path_buf();
     }
     installed
+}
+
+fn direct_traffic_message() -> String {
+    gettext("Trying to connect again. Until then, sites open without the protected connection.")
 }
 
 fn load_problem_message(problem: LoadProblem) -> String {
