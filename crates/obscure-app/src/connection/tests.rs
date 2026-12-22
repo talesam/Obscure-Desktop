@@ -377,3 +377,36 @@ fn plain_dns_server_refused() {
         assert_eq!(m.profiles().dns, "https://dns.example/q");
     });
 }
+
+#[test]
+fn failed_save_told_once() {
+    in_own_home("failed_save_told_once", async |t| {
+        let m = t.manager(&[1001]);
+        let told = std::rc::Rc::new(Cell::new(0));
+        let count = told.clone();
+        m.connect_local("failed", false, move |_| {
+            count.set(count.get() + 1);
+            None
+        });
+        let config = t.home.join("config/obscure");
+        let aside = t.home.join("aside");
+        // A file where the directory was refuses every write.
+        std::fs::rename(&config, &aside).unwrap();
+        std::fs::write(&config, "").unwrap();
+        let id = server_id(&m, 0);
+        for name in ["A", "AB", "ABC"] {
+            m.rename_server(&id, name);
+        }
+        assert_eq!(told.get(), 1);
+        assert!(m.last_error().is_some());
+
+        std::fs::remove_file(&config).unwrap();
+        std::fs::rename(&aside, &config).unwrap();
+        m.rename_server(&id, "ABCD");
+        assert_eq!(told.get(), 1);
+        std::fs::rename(&config, &aside).unwrap();
+        std::fs::write(&config, "").unwrap();
+        m.rename_server(&id, "ABCDE");
+        assert_eq!(told.get(), 2);
+    });
+}

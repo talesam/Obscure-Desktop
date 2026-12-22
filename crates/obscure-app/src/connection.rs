@@ -160,6 +160,8 @@ mod imp {
         pub cmd_tx: RefCell<Option<tokio::sync::mpsc::Sender<Cmd>>>,
         pub wish: Cell<super::Wish>,
         pub last_error: RefCell<Option<String>>,
+        /// The last change is only in memory; the user knows.
+        pub save_failed: Cell<bool>,
         /// Incremented per connection attempt; events from an older session
         /// are ignored so a slow shutdown cannot clobber the new one.
         pub session: Cell<u64>,
@@ -195,6 +197,7 @@ mod imp {
                 cmd_tx: RefCell::new(None),
                 wish: Cell::new(super::Wish::default()),
                 last_error: RefCell::new(None),
+                save_failed: Cell::new(false),
                 session: Cell::new(0),
                 latency_test: RefCell::new(None),
                 startup_warning: RefCell::new(None),
@@ -215,6 +218,7 @@ mod imp {
             static SIGNALS: OnceLock<Vec<glib::subclass::Signal>> = OnceLock::new();
             SIGNALS.get_or_init(|| {
                 vec![
+                    // `last_error` has a new message for the user.
                     glib::subclass::Signal::builder("failed").build(),
                     // Emitted for every new log line (String).
                     glib::subclass::Signal::builder("log-line")
@@ -274,9 +278,28 @@ impl ConnectionManager {
     }
 
     fn save_profiles(&self) {
-        if let Err(e) = self.imp().profiles.borrow().save(&paths::profiles_file()) {
+        let saved = self.imp().profiles.borrow().save(&paths::profiles_file());
+        // The file holds everything, so the next save that works makes up for
+        // the failed ones.
+        let failed_before = self.imp().save_failed.replace(saved.is_err());
+        if let Err(e) = saved {
             tracing::error!("cannot save profiles: {e}");
+            if !failed_before {
+                self.report_failure(
+                    &gettext("Could not read or write Obscure's files."),
+                    gettext(
+                        "Your changes could not be saved and will be lost when Obscure closes.",
+                    ),
+                );
+            }
         }
+    }
+
+    /// Tells the user, also when the window is hidden.
+    fn report_failure(&self, title: &str, message: String) {
+        self.imp().last_error.replace(Some(message.clone()));
+        self.emit_by_name::<()>("failed", &[]);
+        self.emit_by_name::<()>("notification", &[&title, &message, &true]);
     }
 
     /// Brings the list models and derived properties up to date with `profiles`.
@@ -1150,13 +1173,8 @@ impl ConnectionManager {
                     return;
                 }
                 self.imp().wish.set(Wish::Disconnected);
-                *self.imp().last_error.borrow_mut() = Some(msg.clone());
                 self.set_status_text(msg.clone());
-                self.emit_by_name::<()>("failed", &[]);
-                self.emit_by_name::<()>(
-                    "notification",
-                    &[&gettext("Connection failed"), &msg, &true],
-                );
+                self.report_failure(&gettext("Connection failed"), msg);
             }
         }
     }
