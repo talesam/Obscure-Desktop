@@ -67,15 +67,15 @@ pub fn free_ports<const N: usize>() -> Result<([u16; N], Vec<TcpSocket>)> {
 
 /// Runs [`tcp_ping`] for many servers with bounded concurrency, handing each
 /// result to `publish` with the server's index as soon as it arrives. Returns
-/// the index of the fastest server. With `stop_after`, the test ends that
-/// long after the first server that answered.
+/// the indexes of the servers that answered, the fastest first. With
+/// `stop_after`, the test ends that long after the first one.
 pub async fn tcp_ping_all(
     servers: &[Server],
     concurrency: usize,
     timeout: Duration,
     stop_after: Option<Duration>,
     mut publish: impl FnMut(usize, Result<u32>),
-) -> Option<usize> {
+) -> Vec<usize> {
     use futures_util::StreamExt;
     let pings: Vec<_> = servers
         .iter()
@@ -86,7 +86,7 @@ pub async fn tcp_ping_all(
         })
         .collect();
     let mut results = futures_util::stream::iter(pings).buffer_unordered(concurrency.max(1));
-    let mut fastest: Option<(u32, usize)> = None;
+    let mut answered: Vec<(u32, usize)> = Vec::new();
     let mut deadline: Option<tokio::time::Instant> = None;
     loop {
         let next = match deadline {
@@ -96,10 +96,11 @@ pub async fn tcp_ping_all(
             None => results.next().await,
         };
         let Some((i, result)) = next else {
-            return fastest.map(|(_, i)| i);
+            answered.sort_unstable();
+            return answered.into_iter().map(|(_, i)| i).collect();
         };
         if let Ok(ms) = result {
-            fastest = Some(fastest.map_or((ms, i), |best| best.min((ms, i))));
+            answered.push((ms, i));
             if deadline.is_none() {
                 deadline = stop_after.map(|wait| tokio::time::Instant::now() + wait);
             }
@@ -182,11 +183,11 @@ mod tests {
         let servers = [server(silent), server(live_port), server(1)];
         let start = Instant::now();
         let mut seen = Vec::new();
-        let fastest = tcp_ping_all(&servers, 8, Duration::from_secs(1), None, |i, r| {
+        let answered = tcp_ping_all(&servers, 8, Duration::from_secs(1), None, |i, r| {
             seen.push((i, r.is_ok(), start.elapsed()));
         })
         .await;
-        assert_eq!(fastest, Some(1));
+        assert_eq!(answered, [1]);
         assert_eq!(seen.len(), 3);
         for (i, ok, at) in seen {
             assert_eq!(ok, i == 1);
@@ -202,7 +203,7 @@ mod tests {
         let mut servers = vec![server(silent); 20];
         servers.push(server(live_port));
         let start = Instant::now();
-        let fastest = tcp_ping_all(
+        let answered = tcp_ping_all(
             &servers,
             21,
             Duration::from_secs(10),
@@ -210,7 +211,7 @@ mod tests {
             |_, _| {},
         )
         .await;
-        assert_eq!(fastest, Some(20));
+        assert_eq!(answered, [20]);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

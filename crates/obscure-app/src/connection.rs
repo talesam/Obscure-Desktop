@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gettextrs::gettext;
@@ -16,7 +17,9 @@ use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
 use obscure_core::probe::{TARGETS, TUNNEL_TARGETS, local_addresses, wait_for_answer};
-use obscure_core::profile::{ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule};
+use obscure_core::profile::{
+    ApplyMode, LoadProblem, Profiles, RoutePreset, RouteRule, ServerEntry,
+};
 use obscure_core::stats::{RateMeter, StatsClient, TrafficSample, format_bytes, format_rate};
 use obscure_core::subscription::{Fetched, fetch};
 use obscure_core::supervisor::{CoreEvent, RestartPolicy, RunningCore, Supervisor, write_config};
@@ -41,8 +44,13 @@ const AUTOMATIC_TESTS_AT_ONCE: usize = 64;
 /// How long Automatic waits for a faster server after the first answer.
 const AUTOMATIC_GRACE: Duration = Duration::from_millis(500);
 
+/// How many of the fastest servers Automatic asks for an answer.
+const AUTOMATIC_CANDIDATES: usize = 3;
+
 /// Leaves room for a slow first handshake with the server.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same while there is another server to try.
+const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Boxed access event so it can travel through a GLib signal.
@@ -56,13 +64,17 @@ enum UiEvent {
     Progress(Progress),
     Log(String),
     Connected {
+        used: Arc<Candidate>,
         /// `false` after a restart the user did not hear of.
         notify: bool,
         /// `false` when the desktop refused the system proxy.
         proxy_applied: bool,
     },
     /// The core is starting, or being asked whether the server answers.
-    Starting,
+    Starting {
+        /// The first candidate; the ones before did not answer.
+        first: bool,
+    },
     AwaitingPermission,
     /// The core died and is being restarted.
     Restarting {
@@ -76,10 +88,18 @@ enum UiEvent {
     Failed(Error),
 }
 
+/// A server to connect to.
+#[derive(Debug, Clone)]
+struct Candidate {
+    id: String,
+    server: Server,
+}
+
 /// Everything the actor needs to (re)build the Xray configuration.
 #[derive(Debug, Clone)]
 struct SessionParams {
-    server: Server,
+    /// Tried in this order.
+    candidates: Vec<Arc<Candidate>>,
     local_port: u16,
     route_preset: RoutePreset,
     listed_domains: Vec<String>,
@@ -178,6 +198,9 @@ mod imp {
         /// Incremented per connection attempt; events from an older session
         /// are ignored so a slow shutdown cannot clobber the new one.
         pub session: Cell<u64>,
+        /// The session looks for a server by itself: until one answers, the
+        /// selected one is not the one in use.
+        pub choosing: Cell<bool>,
         /// The running latency test.
         pub latency_test: RefCell<Option<tokio::task::AbortHandle>>,
         /// Shown once by the first window (e.g. unreadable profiles file).
@@ -213,6 +236,7 @@ mod imp {
                 last_error: RefCell::new(None),
                 save_failed: Cell::new(false),
                 session: Cell::new(0),
+                choosing: Cell::new(false),
                 latency_test: RefCell::new(None),
                 startup_warning: RefCell::new(None),
             }
@@ -567,11 +591,7 @@ impl ConnectionManager {
     /// The selected server, whatever its name.
     fn selected_server(&self) -> Option<Server> {
         let profiles = self.imp().profiles.borrow();
-        let entry = profiles.selected_entry()?;
-        Some(Server {
-            name: String::new(),
-            ..entry.server.clone()
-        })
+        profiles.selected_entry().map(|e| unnamed(&e.server))
     }
 
     fn set_subscription_updating(&self, id: &str, updating: bool) {
@@ -590,7 +610,7 @@ impl ConnectionManager {
         if self.imp().profiles.borrow_mut().remove_subscription(id) {
             self.save_profiles();
             self.sync_from_profiles();
-            if self.session_active() && self.imp().profiles.borrow().selected != selected_before {
+            if self.uses_selected() && self.imp().profiles.borrow().selected != selected_before {
                 self.disconnect();
             }
         }
@@ -625,13 +645,13 @@ impl ConnectionManager {
         self.test_latency(TESTS_AT_ONCE, None, |_| {});
     }
 
-    /// Replaces a test already running. `done` gets the id of the fastest
-    /// server, if any, unless the test is stopped.
+    /// Replaces a test already running. `done` gets the ids of the servers
+    /// that answered, the fastest first, unless the test is stopped.
     fn test_latency(
         &self,
         at_once: usize,
         stop_after: Option<Duration>,
-        done: impl FnOnce(Option<String>) + 'static,
+        done: impl FnOnce(Vec<String>) + 'static,
     ) {
         self.stop_latency_test();
         let objects: Vec<ServerObject> = self.servers().iter().flatten().collect();
@@ -665,13 +685,13 @@ impl ConnectionManager {
                     let ms = ms.map_or(LATENCY_FAILED, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
                     objects[i].set_latency_ms(ms);
                 }
-                let fastest = task.await.ok().flatten();
+                let answered = task.await.unwrap_or_default();
                 let current = this.imp().latency_test.borrow().as_ref().map(|t| t.id());
                 if current != Some(id) {
                     return;
                 }
                 this.stop_latency_test();
-                done(fastest.map(|i| objects[i].id()));
+                done(answered.into_iter().map(|i| objects[i].id()).collect());
             }
         ));
     }
@@ -786,7 +806,7 @@ impl ConnectionManager {
         self.imp().profiles.borrow_mut().remove(id);
         self.save_profiles();
         self.sync_from_profiles();
-        if was_selected && self.session_active() {
+        if was_selected && self.uses_selected() {
             self.disconnect();
         }
     }
@@ -800,7 +820,7 @@ impl ConnectionManager {
             self.stop_latency_test();
             self.connect_selected(false);
         } else {
-            self.reconnect();
+            self.end_and(Wish::Reconnected);
         }
     }
 
@@ -930,8 +950,18 @@ impl ConnectionManager {
     /// Starts the session over with the current choices. Without a session
     /// there is nothing to do: the next one reads them when it starts.
     fn reconnect(&self) {
-        if self.imp().wish.get() == Wish::Connected && self.stop_session() {
-            self.set_wish(Wish::Reconnected);
+        let next = if self.imp().choosing.get() {
+            Wish::ConnectedAnew
+        } else {
+            Wish::Reconnected
+        };
+        self.end_and(next);
+    }
+
+    /// Ends the session, if there is one, for the `next`.
+    fn end_and(&self, next: Wish) {
+        if self.wanted() && self.stop_session() {
+            self.set_wish(next);
         }
     }
 
@@ -944,6 +974,11 @@ impl ConnectionManager {
     /// fastest-server test, which reads the settings only when it ends).
     fn session_active(&self) -> bool {
         self.imp().cmd_tx.borrow().is_some()
+    }
+
+    /// `true` while the selected server is the one of the session.
+    fn uses_selected(&self) -> bool {
+        self.session_active() && !self.imp().choosing.get()
     }
 
     /// Asks the session to end; `false` when there is none.
@@ -994,12 +1029,9 @@ impl ConnectionManager {
                 clone!(
                     #[weak(rename_to = this)]
                     self,
-                    move |fastest| {
-                        this.set_busy(false);
-                        if let Some(id) = fastest {
-                            this.select(&id);
-                        }
-                        this.connect_selected(at_login);
+                    move |mut fastest| {
+                        fastest.truncate(AUTOMATIC_CANDIDATES);
+                        this.open_session(&fastest, at_login);
                     }
                 ),
             );
@@ -1009,10 +1041,30 @@ impl ConnectionManager {
     }
 
     fn connect_selected(&self, at_login: bool) {
+        self.open_session(&[], at_login);
+    }
+
+    /// Connects to the first of `fastest` that answers, or to the selected
+    /// server when none of them is left.
+    fn open_session(&self, fastest: &[String], at_login: bool) {
         let params = {
             let p = self.imp().profiles.borrow();
-            p.selected_entry().map(|entry| SessionParams {
-                server: entry.server.clone(),
+            let candidate = |entry: &ServerEntry| {
+                Arc::new(Candidate {
+                    id: entry.id.clone(),
+                    server: entry.server.clone(),
+                })
+            };
+            let mut candidates: Vec<_> = fastest
+                .iter()
+                .filter_map(|id| p.get(id).map(candidate))
+                .collect();
+            self.imp().choosing.set(!candidates.is_empty());
+            if candidates.is_empty() {
+                candidates.extend(p.selected_entry().map(candidate));
+            }
+            (!candidates.is_empty()).then(|| SessionParams {
+                candidates,
                 local_port: p.local_port,
                 route_preset: p.route_preset,
                 listed_domains: p.listed_domains.clone(),
@@ -1025,6 +1077,7 @@ impl ConnectionManager {
         };
         let Some(params) = params else {
             self.set_wish(Wish::Disconnected);
+            self.set_busy(false);
             self.set_status_text(gettext("Choose a server to connect"));
             return;
         };
@@ -1175,14 +1228,25 @@ impl ConnectionManager {
                     format_bytes(sample.total.uplink + sample.total.downlink)
                 ));
             }
-            UiEvent::Starting => self.set_status_text(gettext("Connecting…")),
+            UiEvent::Starting { first: true } => self.set_status_text(gettext("Connecting…")),
+            UiEvent::Starting { first: false } => {
+                self.set_status_text(gettext("No answer. Trying another server…"));
+            }
             UiEvent::AwaitingPermission => {
                 self.set_status_text(gettext("Waiting for your permission…"));
             }
             UiEvent::Connected {
+                used,
                 notify,
                 proxy_applied,
             } => {
+                if !self.holds(&used) {
+                    // Removed or changed while it was being tried.
+                    self.end_and(Wish::ConnectedAnew);
+                    return;
+                }
+                self.imp().choosing.set(false);
+                self.select(&used.id);
                 self.set_progress_visible(false);
                 self.set_busy(false);
                 self.set_connected(true);
@@ -1210,6 +1274,14 @@ impl ConnectionManager {
         }
     }
 
+    fn holds(&self, candidate: &Candidate) -> bool {
+        self.imp()
+            .profiles
+            .borrow()
+            .get(&candidate.id)
+            .is_some_and(|e| unnamed(&e.server) == unnamed(&candidate.server))
+    }
+
     /// Settles the end of a session and starts the next one if there is a wish
     /// for it.
     fn finish_session(&self, status: String) {
@@ -1228,6 +1300,13 @@ impl ConnectionManager {
             Wish::Reconnected => self.connect_selected(false),
             Wish::ConnectedAnew => self.start(false),
         }
+    }
+}
+
+fn unnamed(server: &Server) -> Server {
+    Server {
+        name: String::new(),
+        ..server.clone()
     }
 }
 
@@ -1378,6 +1457,7 @@ async fn run_session(
     let outcome = 'session: loop {
         let proxy_applied = proxy.turn_on().await;
         send(UiEvent::Connected {
+            used: running.candidate.clone(),
             notify,
             proxy_applied,
         });
@@ -1391,6 +1471,7 @@ async fn run_session(
         // The desktop keeps the proxy for a first restart, usually over in a
         // moment. After that it has to work without us.
         let mut direct = false;
+        let candidate = running.candidate.clone();
         running = loop {
             let Some(delay) = policy.next_delay() else {
                 break 'session Err(failure);
@@ -1404,7 +1485,7 @@ async fn run_session(
             send(UiEvent::Restarting { direct });
             let restart = async {
                 tokio::time::sleep(delay).await;
-                start_core(&supervisor, params, ui).await
+                start_core(&supervisor, params, &candidate, ANSWER_TIMEOUT, ui).await
             };
             let restarted = tokio::select! {
                 r = restart => r,
@@ -1485,6 +1566,7 @@ async fn refresh_engine(manager: CoreManager, ui: async_channel::WeakSender<UiEv
 
 /// A core whose server answers.
 struct Running {
+    candidate: Arc<Candidate>,
     core: RunningCore,
     /// Where it tells the traffic.
     api_port: u16,
@@ -1525,14 +1607,17 @@ async fn setup_with_patience(
 }
 
 /// Writes the configuration of the session, with ports that are free now.
-fn write_session_config(params: &SessionParams) -> obscure_core::Result<InternalPorts> {
+fn write_session_config(
+    params: &SessionParams,
+    server: &Server,
+) -> obscure_core::Result<InternalPorts> {
     let ([api, first, second], held) = free_ports()?;
     let mut probe = None;
     let config = match &params.config_override {
         Some(raw) => with_api(raw, api)?,
         None => {
             probe = Some([first, second]);
-            let mut opts = ConfigOptions::new(&params.server);
+            let mut opts = ConfigOptions::new(server);
             opts.local_port = params.local_port;
             opts.route_preset = params.route_preset;
             opts.listed_domains = &params.listed_domains;
@@ -1570,7 +1655,8 @@ async fn setup_session(
         .await?;
 
     // An upgrade is judged by this configuration; the core gets its own.
-    write_session_config(params)?;
+    let best = params.candidates.first().ok_or(Error::NoAnswer)?;
+    write_session_config(params, &best.server)?;
     let cfg_path = paths::runtime_config_file();
     match manager.adopt_upgrade(&cfg_path).await {
         Ok(Some(Adoption::Adopted(version))) => {
@@ -1618,22 +1704,37 @@ async fn setup_session(
         }
     }
 
-    send(UiEvent::Starting);
-    start_core(supervisor, params, ui).await
+    let last = params.candidates.len() - 1;
+    for (i, candidate) in params.candidates.iter().enumerate() {
+        send(UiEvent::Starting { first: i == 0 });
+        let timeout = if i == last {
+            ANSWER_TIMEOUT
+        } else {
+            CANDIDATE_TIMEOUT
+        };
+        match start_core(supervisor, params, candidate, timeout, ui).await {
+            Err(Error::NoAnswer) if i < last => {}
+            result => return result,
+        }
+    }
+    Err(Error::NoAnswer)
 }
 
 /// Starts the core and makes sure the server answers through it.
 async fn start_core(
     supervisor: &Supervisor,
     params: &SessionParams,
+    candidate: &Arc<Candidate>,
+    timeout: Duration,
     ui: &async_channel::Sender<UiEvent>,
 ) -> obscure_core::Result<Running> {
-    let ports = write_session_config(params)?;
+    let ports = write_session_config(params, &candidate.server)?;
     let mut core = supervisor
         .start(&paths::runtime_config_file(), params.local_port)
         .await?;
-    let Err(e) = wait_until_usable(params, ports.probe).await else {
+    let Err(e) = wait_until_usable(params, ports.probe, timeout).await else {
         return Ok(Running {
+            candidate: candidate.clone(),
             core,
             api_port: ports.api,
         });
@@ -1650,15 +1751,16 @@ async fn start_core(
 async fn wait_until_usable(
     params: &SessionParams,
     probe_ports: Option<[u16; TARGETS.len()]>,
+    timeout: Duration,
 ) -> obscure_core::Result<()> {
     let tunnel = params.apply_mode == ApplyMode::Tunnel;
     if tunnel {
         wait_until_routed(TUN_NAME, ROUTE_TIMEOUT).await?;
     }
     match probe_ports {
-        Some(ports) => wait_for_answer(&local_addresses(ports), ANSWER_TIMEOUT).await,
+        Some(ports) => wait_for_answer(&local_addresses(ports), timeout).await,
         // With the tunnel up, any connection goes through it.
-        None if tunnel => wait_for_answer(&TUNNEL_TARGETS, ANSWER_TIMEOUT)
+        None if tunnel => wait_for_answer(&TUNNEL_TARGETS, timeout)
             .await
             .map_err(|_| Error::StartTimeout("tunnel: no traffic passes".into())),
         None => Ok(()),

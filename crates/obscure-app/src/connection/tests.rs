@@ -9,7 +9,8 @@ use obscure_core::links::parse_link;
 use super::*;
 
 /// Stands for Xray: listens on every inbound of the configuration. The probe
-/// inbounds answer while the file `server-answers` exists next to it. Nothing
+/// inbounds answer while the file `server-answers` exists next to it, unless
+/// the server's port has a `silent-` file. Nothing
 /// listens while `stuck` does, and it ends at once while `broken` does.
 const FAKE_CORE: &str = r#"#!/bin/bash
 [ "$2" = -test ] && exit 0
@@ -20,14 +21,16 @@ signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
 signal.alarm(120)
 home = os.path.dirname(sys.argv[2])
 config = json.load(open(sys.argv[1]))
+server = config["outbounds"][0]["settings"]["port"]
 with open(home + "/starts", "a") as starts:
-    starts.write("%s\n" % config["outbounds"][0]["settings"]["port"])
+    starts.write("%s\n" % server)
+silent = os.path.exists("%s/silent-%s" % (home, server))
 if os.path.exists(home + "/broken"):
     sys.exit(1)
 if os.path.exists(home + "/stuck"):
     signal.pause()
 def greet(conn):
-    if conn.recv(1) and os.path.exists(home + "/server-answers"):
+    if conn.recv(1) and not silent and os.path.exists(home + "/server-answers"):
         conn.sendall(b"\x15")
     else:
         conn.recv(1 << 16) and conn.recv(1)
@@ -571,6 +574,97 @@ fn automatic_finds_server_behind_dead_ones() {
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(t.starts(), [live_port]);
         assert!(!m.testing());
+        m.shutdown();
+    });
+}
+
+/// Servers that all accept connections, as a list of ports.
+fn live_servers<const N: usize>() -> ([u16; N], impl Sized) {
+    let listeners = [(); N].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+    (ports, listeners)
+}
+
+#[test]
+fn automatic_passes_over_silent_servers() {
+    in_own_home("automatic_passes_over_silent_servers", async |t| {
+        let (ports, _held) = live_servers::<3>();
+        let m = t.manager(&ports);
+        t.mark(&format!("silent-{}", ports[0]), true);
+        t.mark(&format!("silent-{}", ports[1]), true);
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        let first = server_id(&m, 0);
+        until(20, || {
+            if m.connected() {
+                return true;
+            }
+            assert_eq!(m.profiles().selected.as_ref(), Some(&first));
+            false
+        })
+        .await;
+        assert_eq!(t.starts().last(), Some(&ports[2]));
+        assert_eq!(m.profiles().selected, Some(server_id(&m, 2)));
+        assert_eq!(m.selected_name(), ports[2].to_string());
+        // A crash keeps the server that answered.
+        t.kill_core();
+        let before = t.starts().len();
+        until(10, || t.starts().len() > before && m.connected()).await;
+        assert_eq!(t.starts().last(), Some(&ports[2]));
+        m.shutdown();
+    });
+}
+
+#[test]
+fn silent_servers_leave_the_choice_alone() {
+    in_own_home("silent_servers_leave_the_choice_alone", async |t| {
+        let (ports, _held) = live_servers::<2>();
+        let m = t.manager(&ports);
+        t.server_answers(false);
+        m.select_server(&server_id(&m, 1));
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        until(30, || idle(&m)).await;
+        assert_eq!(m.last_error(), Some(error_message(&Error::NoAnswer)));
+        assert_eq!(m.profiles().selected, Some(server_id(&m, 1)));
+        assert_eq!(t.starts().len(), 2);
+    });
+}
+
+#[test]
+fn settings_changed_while_choosing_choose_again() {
+    in_own_home("settings_changed_while_choosing_choose_again", async |t| {
+        let (ports, _held) = live_servers::<2>();
+        let m = t.manager(&ports);
+        t.mark(&format!("silent-{}", ports[0]), true);
+        m.set_auto_select_from_ui(true);
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        m.set_route_preset_from_ui("all");
+        until(20, || !m.busy() && m.connected()).await;
+        assert_eq!(m.selected_name(), ports[1].to_string());
+        m.shutdown();
+    });
+}
+
+#[test]
+fn server_removed_while_tried_is_left() {
+    in_own_home("server_removed_while_tried_is_left", async |t| {
+        let (ports, _held) = live_servers::<3>();
+        let m = t.manager(&ports);
+        t.server_answers(false);
+        m.set_auto_select_from_ui(true);
+        // The chosen one is not the first to be tried.
+        m.select_server(&server_id(&m, 2));
+        m.connect();
+        until(5, || !t.starts().is_empty()).await;
+        let tried = t.starts()[0];
+        let row = m.profiles().servers;
+        let row = row.iter().find(|e| e.server.port == tried).unwrap();
+        m.remove_server(&row.id);
+        t.server_answers(true);
+        until(20, || !m.busy() && m.connected()).await;
+        assert_ne!(t.starts().last(), Some(&tried));
         m.shutdown();
     });
 }
