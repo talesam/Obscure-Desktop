@@ -424,9 +424,19 @@ impl Profiles {
         added
     }
 
-    /// Adds a subscription from a successful fetch. Servers are tagged with
-    /// the subscription id. Returns the new subscription's id.
+    /// Adds a subscription from a successful fetch, or updates the one that
+    /// already has this address. Servers are tagged with the subscription id,
+    /// which is returned.
     pub fn add_subscription(&mut self, url: &str, fetched: &Fetched) -> String {
+        let known = self
+            .subscriptions
+            .iter()
+            .find(|s| s.url == url || Some(&s.url) == fetched.new_url.as_ref())
+            .map(|s| s.id.clone());
+        if let Some(id) = known {
+            self.update_subscription(&id, fetched);
+            return id;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let name = fetched
             .title
@@ -474,15 +484,20 @@ impl Profiles {
         true
     }
 
-    /// Replaces the servers of `group` with `servers`. Exact duplicates in
-    /// the list are dropped, and each previous entry is carried over to at
-    /// most one new server, so ids stay unique.
+    /// Replaces the servers of `group` with `servers`, in the same place of
+    /// the list. Exact duplicates are dropped, and each previous entry is
+    /// carried over to at most one new server, so ids stay unique.
     fn replace_group_servers(&mut self, group: &str, servers: &[Server]) {
         let selected = self.selected_entry().map(|e| unnamed(&e.server));
+        let place = self
+            .servers
+            .iter()
+            .position(|e| e.group.as_deref() == Some(group));
         let (previous, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.servers)
             .into_iter()
             .partition(|e| e.group.as_deref() == Some(group));
         self.servers = kept;
+        let after = self.servers.split_off(place.unwrap_or(self.servers.len()));
 
         let mut listed = HashSet::with_capacity(servers.len());
         let fresh: Vec<&Server> = servers.iter().filter(|s| listed.insert(*s)).collect();
@@ -500,6 +515,7 @@ impl Profiles {
             }
             self.servers.push(entry);
         }
+        self.servers.extend(after);
 
         if self.selected_entry().is_some() {
             return;
@@ -704,6 +720,33 @@ mod tests {
         // Missing file: plain default, nothing to report.
         let (_, none) = Profiles::load_or_recover(&path);
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn known_address_updates_its_group() {
+        let mut p = Profiles::default();
+        let id = p.add_subscription("https://x.example/sub", &fetched(&[1, 2]));
+        let mut moved = fetched(&[2, 3]);
+        moved.new_url = Some("https://new.example/sub".into());
+        assert_eq!(p.add_subscription("https://x.example/sub", &moved), id);
+        assert_eq!(p.subscriptions.len(), 1);
+        assert_eq!(p.servers_in_group(&id), 2);
+        // The old address still leads to the same place.
+        assert_eq!(p.add_subscription("https://x.example/sub", &moved), id);
+        assert_ne!(
+            p.add_subscription("https://x.example/other", &fetched(&[1])),
+            id
+        );
+    }
+
+    #[test]
+    fn refreshed_group_keeps_its_place() {
+        let mut p = Profiles::default();
+        let first = p.add_subscription("https://a.example/sub", &fetched(&[1, 2]));
+        let second = p.add_subscription("https://b.example/sub", &fetched(&[3]));
+        p.update_subscription(&first, &fetched(&[2, 4, 5]));
+        let groups: Vec<_> = p.servers.iter().filter_map(|e| e.group.clone()).collect();
+        assert_eq!(groups, [&first, &first, &first, &second].map(String::clone));
     }
 
     fn fetched(names: &[u16]) -> Fetched {
