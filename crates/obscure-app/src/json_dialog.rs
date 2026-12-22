@@ -153,6 +153,8 @@ impl JsonDialog {
     fn show_config(&self, json: Option<String>) {
         let imp = self.imp();
         let page = if json.is_some() { "editor" } else { "empty" };
+        // A check still running was about the text before.
+        imp.checks.set(imp.checks.get() + 1);
         imp.stack.set_visible_child_name(page);
         imp.validate_button.set_sensitive(json.is_some());
         imp.apply_button.set_sensitive(json.is_some());
