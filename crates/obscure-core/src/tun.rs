@@ -113,11 +113,18 @@ pub fn has_default_route(iface: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Of several default routes, the one with the lowest metric gets the traffic.
 pub fn has_default_route_in(iface: &str, table: &str) -> bool {
-    table.lines().skip(1).any(|line| {
-        let mut f = line.split_whitespace();
-        matches!((f.next(), f.next()), (Some(i), Some("00000000")) if i == iface)
-    })
+    let defaults = table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [name, "00000000", _, _, _, _, metric, "00000000", ..] = fields[..] else {
+            return None;
+        };
+        Some((metric.parse::<u32>().ok()?, name))
+    });
+    defaults
+        .min_by_key(|(metric, _)| *metric)
+        .is_some_and(|(_, name)| name == iface)
 }
 
 /// Waits until the default route points at `iface`, which Xray sets up right
@@ -254,9 +261,16 @@ wlp2s0\t00000000\t0144A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
 wlp2s0\t0044A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
 ";
         assert!(has_default_route_in("obscure0", table));
-        assert!(has_default_route_in("wlp2s0", table));
+        assert!(!has_default_route_in("wlp2s0", table));
         assert!(!has_default_route_in("tun9", table));
         assert!(!has_default_route_in("obscure0", "Iface\tDestination\n"));
+
+        // One without a metric goes before the tunnel, whose own is 1.
+        let table = &format!("{table}eth0\t00000000\t0144A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n");
+        assert!(!has_default_route_in("obscure0", table));
+        // Half of the addresses (0.0.0.0/1) is no default route.
+        let half = "Iface\nobscure0\t00000000\t00000000\t0001\t0\t0\t1\t00000080\t0\t0\t0\n";
+        assert!(!has_default_route_in("obscure0", half));
     }
 
     #[tokio::test]
@@ -273,7 +287,9 @@ wlp2s0\t0044A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
             Path::new("/usr/lib/obscure/obscure-helper"),
             Path::new("/x/xray"),
         );
-        assert_eq!(cmd.get_program(), "pkexec");
+        // A run of the tests may put a stub in its place.
+        let pkexec = std::env::var("OBSCURE_PKEXEC").unwrap_or_else(|_| "pkexec".into());
+        assert_eq!(cmd.get_program(), pkexec.as_str());
         let args: Vec<_> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
