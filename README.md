@@ -131,7 +131,7 @@ Xray runs as a separate process, downloaded at runtime; Obscure never runs as ro
 |---|---|
 | `crates/obscure-core` | GTK-free library: links, subscriptions, config, engine download, supervisor, stats, system proxy, geo, tunnel |
 | `crates/obscure-app` | The GTK4/libadwaita application (`.blp` UI files in `src/ui/`) |
-| `crates/obscure-helper` | Minimal privileged helper for tunnel mode (pkexec CLI and D-Bus prototype) |
+| `crates/obscure-helper` | Minimal privileged helper for tunnel mode (pkexec CLI, and a D-Bus prototype for Flatpak that is not installed) |
 | `data/` | Desktop entry, AppStream metainfo, GSettings schema, polkit action, icons, CSS |
 | `po/` | Translations (English source, 28 languages) |
 | `build-aux/` | Flatpak manifest, vendored Cargo sources, build scripts |

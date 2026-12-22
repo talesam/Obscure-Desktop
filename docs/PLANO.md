@@ -263,7 +263,7 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
 - [x] Seletor "Túnel" ativo. A permissão é pedida automaticamente ao conectar: `pkexec obscure-helper grant-tun <xray>` com `io.github.talesam.Obscure.policy` (ação `grant-tun`, `exec.path` fixo no helper). O helper valida o caminho (`…/obscure/core/xray`, arquivo regular, sem symlink) antes do `setcap`.
 - [x] Capabilities checadas com `getcap` a cada conexão em modo túnel (um update do core troca o binário e perde as caps → pede de novo). `nosuid` detectado via `/proc/self/mounts` com mensagem própria.
 - [x] Preferências → Avançado: regras de rota (domínio/IP-CIDR/geosite/geoip → servidor/direto/bloquear, avaliadas antes do preset), editor do JSON do motor com `xray run -test` (validar, usar como override, voltar ao automático), atalho global via portal GlobalShortcuts. Portas já estavam em Conexão.
-- [x] Protótipo do `obscure-helper --dbus`: serviço de sistema `io.github.talesam.Obscure.Helper` com `GrantTun(path)` autorizado por `CheckAuthorization` do polkit; arquivos `.service`, `system.d/*.conf` e unit systemd instalados pelo meson. Compila e tem testes de validação; ativação real depende de instalação como root (Fase 5).
+- [x] Protótipo do `obscure-helper --dbus`: serviço de sistema `io.github.talesam.Obscure.Helper` com `GrantTun(path)` autorizado por `CheckAuthorization` do polkit; arquivos `.service`, `system.d/*.conf` e unit systemd ficam em `data/`, **sem instalação pelo meson**: nenhum cliente os usa até o Flatpak (Fase 5). A ação do polkit usada pelo `pkexec` é instalada.
 
 ### Fase 5 — Distribuição (1 semana)
 - [~] Ícone final (escudo-prisma, feito em 2026-09-20) + simbólico; faltam screenshots e metainfo completo (releases).
