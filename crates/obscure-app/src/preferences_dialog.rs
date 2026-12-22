@@ -20,6 +20,8 @@ mod imp {
     #[template(resource = "/io/github/talesam/Obscure/ui/preferences-dialog.ui")]
     pub struct PreferencesDialog {
         #[template_child]
+        pub behavior_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
         pub background_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub autostart_row: TemplateChild<adw::SwitchRow>,
@@ -94,11 +96,21 @@ impl PreferencesDialog {
         let imp = dialog.imp();
         imp.manager.set(manager.clone()).expect("set once");
 
-        settings
-            .bind("run-in-background", &*imp.background_row, "active")
-            .build();
-        // Without a tray there is no way back to the window: disable the option.
-        imp.background_row.set_sensitive(has_tray);
+        if has_tray {
+            settings
+                .bind("run-in-background", &*imp.background_row, "active")
+                .build();
+        } else {
+            // There would be no way back to the window. The stored choice
+            // stays for when a tray exists.
+            imp.background_row.set_sensitive(false);
+            imp.background_row.set_subtitle("");
+            imp.behavior_group.set_description(Some(&gettext(
+                "No system tray was found, so closing the window quits Obscure.",
+            )));
+            imp.autostart_row
+                .set_subtitle(&gettext("Obscure opens when you log in."));
+        }
         settings
             .bind("connect-on-start", &*imp.connect_on_start_row, "active")
             .build();
