@@ -352,7 +352,7 @@ impl CoreManager {
         files: Vec<&'static str>,
         mut progress: impl FnMut(Progress),
     ) -> Result<()> {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        create_private_dir(dir)?;
         remove_legacy_temps(dir);
 
         // Digest first: small, and lets us fail early if malformed.
@@ -487,6 +487,7 @@ impl CoreManager {
         if self.is_installed()
             && let Some(version) = self.installed_version()
         {
+            self.make_private();
             return Ok(version);
         }
         progress(Progress::Resolving);
@@ -494,6 +495,18 @@ impl CoreManager {
         self.install(&release, progress).await?;
         self.touch(CORE_STAMP);
         Ok(release.version)
+    }
+
+    /// Closes the core to other accounts: once granted its capabilities, it
+    /// would give them to whoever can run it.
+    fn make_private(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [self.dir.clone(), self.xray_path()] {
+            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!("cannot restrict {}: {e}", path.display());
+            }
+        }
     }
 
     fn next_dir(&self) -> PathBuf {
@@ -504,7 +517,7 @@ impl CoreManager {
     /// process or another.
     fn lock_next(&self) -> Result<Option<StagingLock>> {
         let next = self.next_dir();
-        std::fs::create_dir_all(&next).map_err(|e| Error::io(&next, e))?;
+        create_private_dir(&next)?;
         let dir = std::fs::File::open(&next).map_err(|e| Error::io(&next, e))?;
         match dir.try_lock() {
             Ok(()) => Ok(Some(StagingLock(dir))),
@@ -723,7 +736,7 @@ impl CoreManager {
                 let _ = std::fs::remove_file(&retry);
             }
             Err(_) => {
-                let _ = std::fs::create_dir_all(&self.dir);
+                let _ = create_private_dir(&self.dir);
                 let _ = std::fs::write(&retry, b"");
             }
         }
@@ -731,7 +744,7 @@ impl CoreManager {
     }
 
     async fn update_geo_from(&self, base: &str) -> Result<()> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        create_private_dir(&self.dir)?;
         for name in GEO_FILES {
             let sum = self.small_text(&format!("{base}/{name}.sha256sum")).await?;
             let expected = parse_sha256sum_line(&sum)
@@ -847,6 +860,15 @@ impl Drop for StagingLock {
     }
 }
 
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| Error::io(dir, e))
+}
+
 /// Removes temporary files left by older versions (fixed names) or by a
 /// crashed install of this one. Only our own naming patterns are touched.
 fn remove_legacy_temps(dir: &Path) {
@@ -928,7 +950,7 @@ fn extract(zip_path: &Path, dir: &Path, files: &[&'static str], max_entry: u64) 
     let mut staged = Vec::with_capacity(files.len());
     for name in files {
         let entry = archive.by_name(name)?;
-        let mode = if *name == "xray" { 0o755 } else { 0o644 };
+        let mode = if *name == "xray" { 0o700 } else { 0o644 };
         let (tmp, out) = TempFile::create(dir, name, mode)?;
         let mut writer = std::io::BufWriter::new(out);
         // The declared size may lie: cap what is actually decompressed.
@@ -945,7 +967,7 @@ fn extract(zip_path: &Path, dir: &Path, files: &[&'static str], max_entry: u64) 
             .map_err(|e| Error::io(tmp.path(), e.into_error()))?;
         if *name == "xray" {
             // Explicit, so a restrictive umask cannot drop the exec bit.
-            out.set_permissions(std::fs::Permissions::from_mode(0o755))
+            out.set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| Error::io(tmp.path(), e))?;
         }
         out.sync_all().map_err(|e| Error::io(tmp.path(), e))?;
@@ -1756,6 +1778,29 @@ mod tests {
             }
             let installed = if ok { newest } else { "v26.3.27" };
             assert_eq!(mgr.installed_version().unwrap(), installed);
+        }
+    }
+
+    #[tokio::test]
+    async fn core_closed_to_other_accounts() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::paths::under_umask_022("core_manager::tests::core_closed_to_other_accounts") {
+            return;
+        }
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (_dir, mgr, _config) = upgradable(ACCEPTS, "v26.10.1", ACCEPTS).await;
+        mgr.prepare_upgrade().await.unwrap();
+        let next = mgr.next_dir();
+        for path in [mgr.dir(), &mgr.xray_path(), &next, &next.join("xray")] {
+            assert_eq!(mode(path), 0o700, "{}", path.display());
+        }
+        // Installed by a version that left it open.
+        for path in [mgr.dir(), &mgr.xray_path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        mgr.ensure_installed(|_| {}).await.unwrap();
+        for path in [mgr.dir(), &mgr.xray_path()] {
+            assert_eq!(mode(path), 0o700, "{}", path.display());
         }
     }
 }
