@@ -1077,6 +1077,13 @@ fn parse_shadowsocks_sip002(link: &str) -> Result<Server> {
             "unsupported shadowsocks plugin `{name}`"
         )));
     }
+    if transport_from_query(&p.query)? != Transport::PLAIN_TCP
+        || security_from_query(&p.query, false)? != Security::None
+    {
+        return Err(Error::MalformedLink(
+            "shadowsocks over another transport or TLS is not supported".into(),
+        ));
+    }
     let name = p.name();
     Ok(Server {
         name,
@@ -1908,5 +1915,31 @@ mod tests {
         let s = parse_link(&format!("vless://{UUID}@My_Host.example:443")).unwrap();
         assert_eq!(s.address, "My_Host.example");
         assert!(parse_link(&format!("vless://{UUID}@a%2Fb.example:443")).is_err());
+    }
+
+    #[test]
+    fn shadowsocks_refuses_unsupported_transports() {
+        let base = format!(
+            "ss://{}@h.example:8388",
+            URL_SAFE_NO_PAD.encode("aes-256-gcm:secret")
+        );
+        for query in [
+            "type=ws&path=%2F",
+            "type=grpc",
+            "security=tls&sni=h.example",
+            "security=reality&pbk=PBK",
+            "type=tcp&headerType=http",
+        ] {
+            let err = parse_link(&format!("{base}?{query}#S")).unwrap_err();
+            assert!(matches!(err, Error::MalformedLink(_)), "{query}: {err:?}");
+        }
+        for query in [
+            "type=tcp&security=none",
+            "type=raw&headerType=none&security=",
+            "group=x&host=h.example&sni=h.example",
+        ] {
+            let s = parse_link(&format!("{base}?{query}#S")).unwrap();
+            assert_eq!(s.transport, Transport::PLAIN_TCP, "{query}");
+        }
     }
 }
