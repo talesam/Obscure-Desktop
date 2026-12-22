@@ -1,5 +1,6 @@
 //! What `restore` does when the desktop's proxy settings changed after
-//! `apply`: each value goes back only while it holds what was applied. One test per binary: it sets process env.
+//! `apply`: each value goes back only while it holds what was applied. One test
+//! per binary: it sets process env.
 
 mod common;
 
@@ -112,10 +113,21 @@ async fn user_changes_survive_restore() {
     sp.restore().await.unwrap();
     assert_eq!(gnome(), ("manual".into(), "new.corp".into(), 8080));
     let socks = gio::Settings::new("org.gnome.system.proxy.socks");
-    assert_eq!(socks.string("host"), "old.corp");
+    assert_eq!(socks.string("host"), "", "stored, but off before");
     assert_eq!(kde(&rc)["ProxyType"], "1");
     assert_eq!(kde(&rc)["httpProxy"], "http://new.corp 8080");
-    assert_eq!(kde(&rc)["socksProxy"], "socks://old.corp 1080");
+    assert_eq!(kde(&rc).get("socksProxy"), None);
+
+    // The user typed the old, disabled proxy back.
+    reset();
+    sp.apply(PORT).await.unwrap();
+    http.set_string("host", "old.corp").unwrap();
+    http.set_int("port", 3128).unwrap();
+    set_kde(&rc, "1", "http://old.corp 3128", ours);
+    sp.restore().await.unwrap();
+    assert_eq!(gnome(), ("manual".into(), "old.corp".into(), 3128));
+    assert_eq!(kde(&rc)["ProxyType"], "1");
+    assert_eq!(kde(&rc)["httpProxy"], "http://old.corp 3128");
 
     // The user turned the proxy off: it stays off, without our addresses.
     reset();

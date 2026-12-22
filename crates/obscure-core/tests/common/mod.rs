@@ -11,8 +11,8 @@ impl FakeDesktop {
     /// Sets up HOME/XDG dirs, a session bus that does not exist, an
     /// in-memory GSettings backend (or no GNOME schemas at all when `gnome`
     /// is false) and a `kwriteconfig6` that writes `kioslaverc`, or with
-    /// `kde_fails` refuses our SOCKS proxy halfway through. Returns `None` if `gnome` is requested but the schema is
-    /// missing on this machine.
+    /// `kde_fails` refuses our SOCKS proxy halfway through. Returns `None` if
+    /// `gnome` is requested but the schema is missing on this machine.
     pub fn new(gnome: bool, kde_fails: bool) -> Option<Self> {
         let dir = tempfile::tempdir().expect("temporary directory");
         let bin = dir.path().join("bin");
@@ -29,11 +29,15 @@ impl FakeDesktop {
 # --file kioslaverc --group <group> --key <key> <value>|--delete
 echo "$*" >> '{log}'
 case "$7" in {refused}) exit 1;; esac
+[ "$6" != "$(cat '{locked}' 2>/dev/null)" ] || exit 1
+[ ! -e '{limit}' ] || [ "$(wc -l < '{log}')" -le "$(cat '{limit}')" ] || exit 1
 rc='{rc}'
 [ -e "$rc" ] && sed -i "/^$6=/d" "$rc"
 [ "$7" = --delete ] || printf '[%s]\n%s=%s\n' "$4" "$6" "$7" >> "$rc"
 "#,
                 log = log.display(),
+                locked = dir.path().join("kwrite.locked").display(),
+                limit = dir.path().join("kwrite.limit").display(),
                 rc = config.join("kioslaverc").display()
             ),
         )
@@ -74,6 +78,23 @@ rc='{rc}'
     #[allow(dead_code, reason = "each test binary uses a part of it")]
     pub fn kioslaverc(&self) -> PathBuf {
         self.dir.path().join("config/kioslaverc")
+    }
+
+    /// Lets `kwriteconfig6` write `count` more keys and refuse the others.
+    #[allow(dead_code, reason = "each test binary uses a part of it")]
+    pub fn limit_kwrite(&self, count: Option<usize>) {
+        let limit = self.dir.path().join("kwrite.limit");
+        std::fs::write(self.dir.path().join("kwrite.log"), "").expect("writable log");
+        match count {
+            Some(count) => std::fs::write(limit, count.to_string()).expect("writable limit"),
+            None => std::fs::remove_file(limit).expect("limit set before"),
+        }
+    }
+
+    /// Makes `kwriteconfig6` refuse `key`; an empty one refuses none.
+    #[allow(dead_code, reason = "each test binary uses a part of it")]
+    pub fn lock_kwrite(&self, key: &str) {
+        std::fs::write(self.dir.path().join("kwrite.locked"), key).expect("writable lock");
     }
 
     #[allow(dead_code, reason = "each test binary uses a part of it")]
