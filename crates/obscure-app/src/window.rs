@@ -454,8 +454,10 @@ impl ObscureWindow {
         }
         // What has it outside the page stays in use. A toast is no place for it:
         // one with the focus never goes away.
-        let kept = GtkWindowExt::focus(self)
-            .is_some_and(|widget| !widget.is_ancestor(&*self.imp().toast_overlay));
+        let kept = GtkWindowExt::focus(self).is_some_and(|widget| {
+            // One removed from the window may still be named.
+            widget.is_ancestor(self) && !widget.is_ancestor(&*self.imp().toast_overlay)
+        });
         if kept {
             return;
         }
