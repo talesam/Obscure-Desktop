@@ -1812,6 +1812,7 @@ async fn setup_session(
     }
 
     let last = params.candidates.len() - 1;
+    let mut failure = Error::NoAnswer;
     for (i, candidate) in params.candidates.iter().enumerate() {
         send(UiEvent::Starting { first: i == 0 });
         let timeout = if i == last {
@@ -1820,11 +1821,13 @@ async fn setup_session(
             CANDIDATE_TIMEOUT
         };
         match start_core(supervisor, params, candidate, timeout, ui).await {
-            Err(Error::NoAnswer) if i < last => {}
+            Err(Error::NoAnswer) => {}
+            // It names a cause, which no silent server after it does.
+            Err(e @ Error::ConfigRejected(_)) => failure = e,
             result => return result,
         }
     }
-    Err(Error::NoAnswer)
+    Err(failure)
 }
 
 /// Starts the core and makes sure the server answers through it.

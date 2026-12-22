@@ -10,10 +10,16 @@ use super::*;
 
 /// Stands for Xray: listens on every inbound of the configuration. The probe
 /// inbounds answer while the file `server-answers` exists next to it, unless
-/// the server's port has a `silent-` file. Nothing
-/// listens while `stuck` does, and it ends at once while `broken` does.
+/// the server's port has a `silent-` file; with a `refused-` one the
+/// configuration is no good. Nothing listens while `stuck` exists, and it ends
+/// at once while `broken` does.
 const FAKE_CORE: &str = r#"#!/bin/bash
-[ "$2" = -test ] && exit 0
+if [ "$2" = -test ]; then
+    for refused in "${0%/*}"/refused-*; do
+        [ -e "$refused" ] && grep -Eq "\"port\": *${refused##*-}\b" "$4" && exit 23
+    done
+    exit 0
+fi
 exec -a "$0" python3 -c '
 import json, os, signal, socket, sys, threading
 signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
@@ -714,6 +720,34 @@ fn automatic_passes_over_silent_servers() {
         until(10, || t.starts().len() > before && m.connected()).await;
         assert_eq!(t.starts().last(), Some(&ports[2]));
         m.shutdown();
+    });
+}
+
+#[test]
+fn automatic_passes_over_refused_servers() {
+    in_own_home("automatic_passes_over_refused_servers", async |t| {
+        let (ports, _held) = live_servers::<2>();
+        let m = t.manager(&ports);
+        m.set_auto_select_from_ui(true);
+        for (refused, works) in [(0, 1), (1, 0)] {
+            let mark = format!("refused-{}", ports[refused]);
+            t.mark(&mark, true);
+            m.connect();
+            until(10, || !m.busy()).await;
+            assert!(m.connected(), "{:?}", m.last_error());
+            assert_eq!(m.selected_name(), ports[works].to_string());
+            m.disconnect();
+            until(5, || idle(&m)).await;
+            t.mark(&mark, false);
+        }
+
+        // None works, and one of them says why.
+        t.mark(&format!("refused-{}", ports[0]), true);
+        t.mark(&format!("silent-{}", ports[1]), true);
+        m.connect();
+        until(25, || idle(&m)).await;
+        let refusal = error_message(&Error::ConfigRejected(String::new()));
+        assert_eq!(m.last_error(), Some(refusal));
     });
 }
 
