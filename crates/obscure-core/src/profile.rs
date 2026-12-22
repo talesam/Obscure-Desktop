@@ -231,9 +231,6 @@ pub enum LoadProblem {
     NotSaving,
 }
 
-/// The settings read by [`lenient_list`].
-const LISTS: [&str; 4] = ["servers", "subscriptions", "listed_domains", "custom_rules"];
-
 /// Reads a list entry by entry, so one bad entry (hand-edited, or written by
 /// a newer version) costs only itself.
 fn lenient_list<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
@@ -291,16 +288,10 @@ impl Default for Profiles {
 impl Profiles {
     /// The profile, and whether something in it could not be used.
     fn parse(bytes: &[u8]) -> Result<(Self, bool)> {
-        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
-        let listed: usize = LISTS
-            .iter()
-            .filter_map(|key| fields.get(*key)?.as_array())
-            .map(Vec::len)
-            .sum();
-        let json = serde_json::Value::Object(fields);
+        let json = serde_json::Value::Object(serde_json::from_slice(bytes)?);
         let whole = Self::deserialize(&json);
         let mut partly_read = whole.is_err();
-        let mut profiles = whole.or_else(|_| Self::from_readable_fields(json))?;
+        let mut profiles = whole.or_else(|_| Self::from_readable_fields(json.clone()))?;
         profiles.servers.retain(|entry| {
             entry
                 .server
@@ -308,11 +299,15 @@ impl Profiles {
                 .inspect_err(|e| tracing::warn!("profiles: leaving out server {}: {e}", entry.id))
                 .is_ok()
         });
-        let kept = profiles.servers.len()
-            + profiles.subscriptions.len()
-            + profiles.listed_domains.len()
-            + profiles.custom_rules.len();
-        partly_read |= kept < listed;
+        // The settings read by `lenient_list`.
+        partly_read |= [
+            ("servers", profiles.servers.len()),
+            ("subscriptions", profiles.subscriptions.len()),
+            ("listed_domains", profiles.listed_domains.len()),
+            ("custom_rules", profiles.custom_rules.len()),
+        ]
+        .iter()
+        .any(|(key, kept)| json[*key].as_array().is_some_and(|l| l.len() > *kept));
         profiles.migrate();
         Ok((profiles, partly_read))
     }
