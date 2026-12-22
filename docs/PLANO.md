@@ -143,14 +143,13 @@ Obscure-Desktop/
 ### 3.2 Dados em disco (XDG, compatível com Flatpak)
 - `~/.config/obscure/profiles.json` — perfis, grupos, assinaturas (serde; migração por campo `version`).
 - `~/.local/share/obscure/core/{xray, geoip.dat, geosite.dat, VERSION}` — core baixado, SHA-256 verificado via `.dgst`.
-- `~/.local/share/obscure/state.json` — proxy de sistema anterior (para restauração) e último perfil.
-- `~/.cache/obscure/logs/xray.log` — rotação simples.
+- `~/.local/share/obscure/state.json` — proxy de sistema anterior (para restauração).
 - Segredos (senhas de assinatura com auth) → `oo7`.
 
 ### 3.3 Gerenciamento do Xray-core
 - Versionamento por data. **Decisão (2026-09-25): usar sempre a release mais nova, pré-releases incluídas.** O Xray publica seu fluxo normal como pré-release e raramente promove uma estável (a "latest" v26.3.27 tinha 6 meses e não fazia rotas do `tun` no Linux). Checagem 1×/dia (`prepare_upgrade`), nova tentativa 1 h após falha. Sem toggle de canal.
 - **Atualização sem risco (decisão de 2026-12-22):** conectar usa na hora o core instalado; a release nova é baixada em segundo plano para `core/next/` e a conexão seguinte a adota (`adopt_upgrade`, por rename) só se ela aceitar a configuração em uso (`run -test`). Recusada, é apagada e a versão fica em `core/refused` para não ser baixada de novo. Se o core instalado também recusa, a culpa é da configuração e a nova continua esperando. Só a saída com código 23, que o Xray usa para uma configuração inválida, é recusa: qualquer outro código (2 na falta de memória), um sinal, o limite de 20 s ou um erro de E/S deixam a nova esperando e a conexão segue com a instalada. O diretório do core e o binário são 0700.
-- Download de `https://api.github.com/repos/XTLS/Xray-core/releases/latest` → asset `Xray-linux-64.zip` (x86_64) / `Xray-linux-arm64-v8a.zip` (aarch64) + `.dgst`. Verificar SHA-256 antes de extrair.
+- Download da release mais nova entre as 10 últimas de `https://api.github.com/repos/XTLS/Xray-core/releases` → asset `Xray-linux-64.zip` (x86_64) / `Xray-linux-arm64-v8a.zip` (aarch64) + `.dgst`. Verificar SHA-256 antes de extrair.
 - Geo: `Loyalsoldier/v2ray-rules-dat` (`geoip.dat`, `geosite.dat`, releases diárias) via `releases/latest/download/…` + `.sha256sum`. Checagem 1×/dia.
 - Execução: `xray run -c <config>` com `XRAY_LOCATION_ASSET` apontando para o dir de dados. Validação prévia com `xray run -test`. Stdout/stderr lidos em stream para o painel de log.
 - gRPC: `api.listen = 127.0.0.1:<porta aleatória>` com `StatsService` (+ `LoggerService`). Protos vendorizados de `app/stats/command/command.proto` e dependências (`common/serial/typed_message.proto`), compilados com `tonic-build`. Contadores `outbound>>>proxy>>>traffic>>>uplink|downlink`.
@@ -184,7 +183,7 @@ Suporte de protocolos (fase 1): **VLESS** (raw/ws/grpc/xhttp/httpupgrade; tls/re
 ### 3.7 Modo TUN (Avançado, fase 4)
 - Usar o **inbound `tun` nativo do Xray**: `gateway`, `autoSystemRoutingTable: ["0.0.0.0/0","::/0"]`, `autoOutboundsInterface: "auto"`. Dispensa sing-box e tun2socks. **Atenção: endereço e rotas automáticos no Linux só existem a partir do v26.7.11** (`ensure_tun_capable` garante isso; versões antigas só criam a interface). O próprio Xray completa o handshake TCP das conexões do túnel, então "conectado" só vale quando um servidor TLS público devolve bytes (`probe::TARGETS`, ver 3.4). Gateway em 198.18.0.1/30 (faixa de benchmark, RFC 2544) para não colidir com as bridges 172.x do Docker.
 - Privilégio, em dois níveis:
-  1. **Simples (primeiro):** botão "Conceder permissão" → `pkexec setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep <xray>` com arquivo `.policy` próprio. Reaplicado automaticamente após atualizar o core. Funciona em instalação nativa (Arch/AUR).
+  1. **Simples (primeiro):** botão "Conceder permissão" → `pkexec obscure-helper grant-tun <xray>` (cap_net_admin, cap_net_raw e cap_net_bind_service) com arquivo `.policy` próprio. Reaplicado automaticamente após atualizar o core. Funciona em instalação nativa (Arch/AUR).
   2. **Robusto (depois):** `obscure-helper` como serviço D-Bus de sistema ativado por polkit, que abre `/dev/net/tun`, configura rotas e passa o fd via `XRAY_TUN_FD`. É o único caminho viável para Flatpak (via `flatpak-spawn --host` ou serviço pré-instalado) e AppImage (`nosuid`).
 - Nunca setuid root (Throne). Nunca rodar a GUI como root (Hiddify).
 - Regra de UI: TUN e Proxy de sistema são **um seletor** ("Como aplicar: Proxy de sistema | Túnel (todo o tráfego)"), não dois toggles independentes que conflitam.
