@@ -16,6 +16,8 @@ mod caps;
 mod dbus;
 mod validate;
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -47,9 +49,12 @@ fn run(result: Result<(), String>) -> ExitCode {
 }
 
 /// Grants the capabilities to the Xray binary of user `owner` after
-/// validating it.
+/// validating it, and closes it to everyone else, who would get them too by
+/// running it.
 fn grant_tun(path: &Path, owner: u32) -> Result<(), String> {
     let file = validate::open_xray_binary(path, Some(owner))?;
+    file.set_permissions(Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot restrict the file to its owner: {e}"))?;
     caps::set(&file, caps::TUN_CAPS)
 }
 
@@ -67,4 +72,26 @@ fn describe_caps(path: &Path) -> Result<String, String> {
     } else {
         format!("{} {caps}", path.display())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn binary_closed_before_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("obscure/core");
+        std::fs::create_dir_all(&core).unwrap();
+        let xray = core.join("xray");
+        std::fs::write(&xray, b"x").unwrap();
+        std::fs::set_permissions(&xray, Permissions::from_mode(0o755)).unwrap();
+        let meta = std::fs::metadata(&xray).unwrap();
+        // Without root the capabilities themselves are refused.
+        let _ = grant_tun(&xray, meta.uid());
+        assert_eq!(std::fs::metadata(&xray).unwrap().mode() & 0o777, 0o700);
+    }
 }

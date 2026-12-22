@@ -6,12 +6,12 @@ Type=dbus
 BusName=io.github.talesam.Obscure.Helper
 ExecStart=@helper@ --dbus
 
-# The helper only opens the user's Xray binary and writes its
-# security.capability xattr. Everything else is locked down. /home must stay
+# The helper only opens the user's Xray binary, sets its mode (CAP_FOWNER)
+# and writes its security.capability xattr. Everything else is locked down. /home must stay
 # writable for that xattr, so ProtectHome is not used; ProtectSystem=full
 # keeps /usr, /boot and /etc read-only, so even a validation bug could not
 # grant capabilities to a system binary.
-CapabilityBoundingSet=CAP_SETFCAP CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SETFCAP CAP_DAC_READ_SEARCH CAP_FOWNER
 AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=full
