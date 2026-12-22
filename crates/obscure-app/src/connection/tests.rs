@@ -64,6 +64,10 @@ fn in_own_home<F: Future<Output = ()>>(name: &str, scenario: impl FnOnce(Fixture
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CACHE_HOME", home.join("cache"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", home.join("bin").display()),
+        )
         .env("GSETTINGS_BACKEND", "memory")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .status()
@@ -126,6 +130,28 @@ impl Fixture {
         let m = self.manager(ports);
         m.set_apply_mode_from_ui("system_proxy");
         m
+    }
+
+    /// Adds a `kwriteconfig6` that refuses every change while `locked`.
+    fn lock_kde(&self, locked: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.home.join("bin");
+        let config = self.home.join("config/kioslaverc");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("kwriteconfig6");
+        let text = if locked {
+            "#!/bin/sh\nexit 1\n".to_owned()
+        } else {
+            format!(
+                r#"#!/bin/sh
+[ ! -e '{rc}' ] || sed -i "/^$6=/d" '{rc}'
+[ "$7" = --delete ] || printf '[%s]\n%s=%s\n' "$4" "$6" "$7" >> '{rc}'
+"#,
+                rc = config.display()
+            )
+        };
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     fn core(&self) -> PathBuf {
@@ -481,6 +507,34 @@ fn disconnect_in_first_restart_frees_the_desktop() {
         m.disconnect();
         until(5, || idle(&m)).await;
         assert_eq!(desktop_proxy(), "auto");
+    });
+}
+
+#[test]
+fn stuck_proxy_is_told_and_retried() {
+    in_own_home("stuck_proxy_is_told_and_retried", async |t| {
+        let m = t.system_proxy_manager(&[1001]);
+        let left = SysProxy::new(paths::state_file());
+        t.lock_kde(false);
+        m.connect();
+        until(10, || m.connected()).await;
+        let told = notifications(&m);
+        t.lock_kde(true);
+        m.disconnect();
+        until(5, || idle(&m)).await;
+        assert_eq!(*told.borrow(), [stuck_proxy_message()]);
+        assert_eq!(m.last_error(), Some(stuck_proxy_message()));
+        assert!(left.is_dirty());
+
+        // At the next start of the program, and with any other mode.
+        assert!(!m.recover_from_crash());
+        assert_eq!(m.take_startup_warning(), Some(stuck_proxy_message()));
+        t.lock_kde(false);
+        m.set_apply_mode_from_ui("local_only");
+        m.connect();
+        until(10, || m.connected()).await;
+        assert!(!left.is_dirty());
+        m.shutdown();
     });
 }
 

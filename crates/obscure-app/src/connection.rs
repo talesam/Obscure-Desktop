@@ -70,6 +70,8 @@ enum UiEvent {
         direct: bool,
     },
     Traffic(TrafficSample),
+    /// The session ends and the desktop did not take its settings back.
+    ProxyStuck,
     Disconnected,
     Failed(Error),
 }
@@ -894,7 +896,13 @@ impl ConnectionManager {
             tracing::warn!("previous session left the system proxy applied; restoring");
             match runtime().block_on(sysproxy.restore()) {
                 Ok(()) => restored = true,
-                Err(e) => tracing::error!("restore failed: {e}"),
+                Err(e) => {
+                    tracing::error!("restore failed: {e}");
+                    self.imp()
+                        .startup_warning
+                        .borrow_mut()
+                        .get_or_insert_with(stuck_proxy_message);
+                }
             }
         }
         let (mode, port) = {
@@ -1106,6 +1114,15 @@ impl ConnectionManager {
                 // The country list comes with it.
                 self.resolve_countries();
             }
+            UiEvent::ProxyStuck => {
+                // The next session takes care of it.
+                if !matches!(
+                    self.imp().wish.get(),
+                    Wish::Reconnected | Wish::ConnectedAnew
+                ) {
+                    self.report_failure(&gettext("Disconnected"), stuck_proxy_message());
+                }
+            }
             // Sent before the session heard that it has to end.
             _ if ending => {}
             UiEvent::Progress(p) => match p {
@@ -1304,22 +1321,13 @@ impl DesktopProxy<'_> {
     }
 }
 
-/// Runs one session: connects, keeps the connection until it is told to stop
-/// or cannot any more, and leaves the desktop as it was.
-///
-/// The settings of the desktop change only between the parts that a stop can
-/// cancel: a change dropped halfway would race with the one that undoes it.
+/// Runs one session and leaves the desktop as it was.
 async fn actor(
     params: SessionParams,
     user_agent: String,
     ui: async_channel::Sender<UiEvent>,
     mut cmds: tokio::sync::mpsc::Receiver<Cmd>,
 ) {
-    let send = |ev: UiEvent| {
-        let _ = ui.send_blocking(ev);
-    };
-    let manager = CoreManager::new(paths::core_dir(), &user_agent);
-    let supervisor = core_supervisor();
     let mut proxy = DesktopProxy {
         settings: SysProxy::new(paths::state_file()),
         port: (params.apply_mode == ApplyMode::SystemProxy).then_some(params.local_port),
@@ -1327,26 +1335,43 @@ async fn actor(
         ui: &ui,
     };
     proxy.clear_leftovers().await;
+    let outcome = run_session(&params, &user_agent, &mut proxy, &ui, &mut cmds).await;
+    if proxy.settings.is_dirty() {
+        let _ = ui.send_blocking(UiEvent::ProxyStuck);
+    }
+    let _ = ui.send_blocking(match outcome {
+        Ok(()) => UiEvent::Disconnected,
+        Err(e) => UiEvent::Failed(e),
+    });
+}
 
+/// Connects and keeps the connection until it is told to stop, or cannot any
+/// more.
+///
+/// The settings of the desktop change only between the parts that a stop can
+/// cancel: a change dropped halfway would race with the one that undoes it.
+async fn run_session(
+    params: &SessionParams,
+    user_agent: &str,
+    proxy: &mut DesktopProxy<'_>,
+    ui: &async_channel::Sender<UiEvent>,
+    cmds: &mut tokio::sync::mpsc::Receiver<Cmd>,
+) -> obscure_core::Result<()> {
+    let send = |ev: UiEvent| {
+        let _ = ui.send_blocking(ev);
+    };
+    let manager = CoreManager::new(paths::core_dir(), user_agent);
+    let supervisor = core_supervisor();
     // Dropping the future kills a half-started core (`kill_on_drop`) and the
     // polkit prompt.
     let ready = tokio::select! {
-        r = setup_with_patience(&params, &manager, &supervisor, &ui) => r,
-        _ = cmds.recv() => {
-            send(UiEvent::Disconnected);
-            return;
-        }
+        r = setup_with_patience(params, &manager, &supervisor, ui) => r,
+        _ = cmds.recv() => return Ok(()),
     };
     // After the setup: in tunnel mode a download already running would lose its
     // connection to the route change. A failed setup needs the updates more.
     tokio::spawn(refresh_engine(manager, ui.downgrade()));
-    let mut running = match ready {
-        Ok(running) => running,
-        Err(e) => {
-            send(UiEvent::Failed(e));
-            return;
-        }
-    };
+    let mut running = ready?;
 
     let mut policy = RestartPolicy::default();
     let mut notify = true;
@@ -1357,7 +1382,7 @@ async fn actor(
             proxy_applied,
         });
         let connected_at = tokio::time::Instant::now();
-        let Some(mut failure) = watch_core(&mut running, &mut cmds, &ui).await else {
+        let Some(mut failure) = watch_core(&mut running, cmds, ui).await else {
             break Ok(());
         };
         if connected_at.elapsed() > Duration::from_secs(60) {
@@ -1379,7 +1404,7 @@ async fn actor(
             send(UiEvent::Restarting { direct });
             let restart = async {
                 tokio::time::sleep(delay).await;
-                start_core(&supervisor, &params, &ui).await
+                start_core(&supervisor, params, ui).await
             };
             let restarted = tokio::select! {
                 r = restart => r,
@@ -1396,10 +1421,7 @@ async fn actor(
 
     proxy.turn_off().await;
     running.core.stop().await;
-    send(match outcome {
-        Ok(()) => UiEvent::Disconnected,
-        Err(e) => UiEvent::Failed(e),
-    });
+    outcome
 }
 
 /// Passes on what the core tells until it ends, which it returns, or until
@@ -1705,6 +1727,12 @@ fn helper_path() -> std::path::PathBuf {
 
 fn direct_traffic_message() -> String {
     gettext("Trying to connect again. Until then, sites open without the protected connection.")
+}
+
+fn stuck_proxy_message() -> String {
+    gettext(
+        "The system proxy could not be turned off, so sites may not open. Turn it off in the network settings of your system.",
+    )
 }
 
 fn load_problem_message(problem: LoadProblem) -> String {
