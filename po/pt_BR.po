@@ -496,6 +496,10 @@ msgstr "Verificando o download…"
 msgid "Installing the connection engine…"
 msgstr "Instalando o motor de conexão…"
 
+#: crates/obscure-app/src/connection.rs:1113
+msgid "Waiting for your permission…"
+msgstr "Aguardando sua permissão…"
+
 #: crates/obscure-app/src/connection.rs:1065
 msgid "Connected · system proxy active"
 msgstr "Conectado · proxy do sistema ativo"
@@ -584,6 +588,10 @@ msgstr "A porta local já está em uso por outro programa. Mude a porta nas Pref
 msgid "The connection engine stopped unexpectedly."
 msgstr "O motor de conexão encerrou inesperadamente."
 
+#: crates/obscure-app/src/humanize.rs:47
+msgid "The server did not answer. Check your internet connection or choose another server."
+msgstr "O servidor não respondeu. Verifique sua conexão com a internet ou escolha outro servidor."
+
 #: crates/obscure-app/src/humanize.rs:48
 msgid "The tunnel came up but no traffic passes through it. Check the connection log."
 msgstr "O túnel subiu, mas nenhum tráfego passa por ele. Veja o log da conexão."
@@ -603,6 +611,10 @@ msgstr "Não foi possível avisar o sistema sobre o novo proxy."
 #: crates/obscure-app/src/humanize.rs:55
 msgid "Could not read or write Obscure's files."
 msgstr "Não foi possível ler ou gravar os arquivos do Obscure."
+
+#: crates/obscure-app/src/connection.rs:291
+msgid "Changes not saved. They will be lost when you quit."
+msgstr "Alterações não salvas. Elas serão perdidas ao sair."
 
 #: crates/obscure-app/src/humanize.rs:56
 msgid "Could not read traffic statistics."
@@ -751,6 +763,10 @@ msgstr "Bloquear"
 #: crates/obscure-app/src/preferences_dialog.rs:230
 msgid "Send to"
 msgstr "Enviar para"
+
+#: crates/obscure-app/src/preferences_dialog.rs:330
+msgid "The DNS address must start with https://"
+msgstr "O endereço de DNS deve começar com https://"
 
 #: crates/obscure-app/src/subscription_object.rs:50
 msgid "%n server"

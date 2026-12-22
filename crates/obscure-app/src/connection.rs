@@ -288,9 +288,7 @@ impl ConnectionManager {
             if !failed_before {
                 self.report_failure(
                     &gettext("Could not read or write Obscure's files."),
-                    gettext(
-                        "Your changes could not be saved and will be lost when Obscure closes.",
-                    ),
+                    gettext("Changes not saved. They will be lost when you quit."),
                 );
             }
         }

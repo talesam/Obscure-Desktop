@@ -327,7 +327,7 @@ fn mark_dns(row: &adw::EntryRow) {
 }
 
 fn dns_refused_message() -> String {
-    gettext("The DNS server was not changed: its address must start with https://.")
+    gettext("The DNS address must start with https://")
 }
 
 fn target_label(t: RuleTarget) -> String {
