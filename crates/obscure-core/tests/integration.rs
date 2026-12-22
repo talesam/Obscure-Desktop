@@ -31,7 +31,7 @@ async fn connect_and_fetch_through_proxy() {
         server.name,
         server.protocol.label(),
         server.transport.label(),
-        server.security.label()
+        server.security.label().unwrap_or("none")
     );
 
     let [port, api_port] = obscure_core::latency::free_ports().unwrap();

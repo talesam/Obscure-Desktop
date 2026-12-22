@@ -101,7 +101,7 @@ fn generated_configs_pass_xray_test() {
             server.name,
             server.protocol.label(),
             server.transport.label(),
-            server.security.label()
+            server.security.label().unwrap_or("none")
         );
         if !out.status.success() || !text.contains("Configuration OK") {
             failures.push(format!("{label}\n{text}"));

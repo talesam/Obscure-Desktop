@@ -8,6 +8,8 @@ use gtk::subclass::prelude::*;
 use obscure_core::latency::{LatencyClass, classify};
 use obscure_core::profile::ServerEntry;
 
+use crate::humanize::security_label;
+
 /// Sentinel values for `latency_ms`.
 pub const LATENCY_UNKNOWN: i32 = -1;
 pub const LATENCY_FAILED: i32 = -2;
@@ -63,7 +65,7 @@ impl ServerObject {
         let mut subtitle = format!(
             "{} · {} · {}:{}",
             s.protocol.label(),
-            s.security.label(),
+            security_label(&s.security),
             s.address,
             s.port
         );

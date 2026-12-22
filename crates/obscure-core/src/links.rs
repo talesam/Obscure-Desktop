@@ -242,11 +242,12 @@ pub enum Security {
 }
 
 impl Security {
-    pub fn label(&self) -> &'static str {
+    /// Name of the protection, if any.
+    pub fn label(&self) -> Option<&'static str> {
         match self {
-            Security::None => "sem TLS",
-            Security::Tls { .. } => "TLS",
-            Security::Reality { .. } => "REALITY",
+            Security::None => None,
+            Security::Tls { .. } => Some("TLS"),
+            Security::Reality { .. } => Some("REALITY"),
         }
     }
 }

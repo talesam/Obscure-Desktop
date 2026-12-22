@@ -7,6 +7,7 @@ use gtk::glib;
 use obscure_core::links::{Server, to_link};
 
 use crate::connection::ConnectionManager;
+use crate::humanize::security_label;
 
 mod imp {
     use super::*;
@@ -113,7 +114,7 @@ impl ServerDialog {
         for label in [
             server.protocol.label().to_owned(),
             server.transport.label().to_owned(),
-            server.security.label().to_owned(),
+            security_label(&server.security),
         ] {
             let chip = gtk::Label::builder()
                 .label(&label)

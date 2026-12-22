@@ -1,7 +1,8 @@
-//! Maps core errors to short messages in the user's language.
+//! Puts what the core reports into words in the user's language.
 
 use gettextrs::gettext;
 use obscure_core::Error;
+use obscure_core::links::Security;
 
 pub fn error_message(err: &Error) -> String {
     match err {
@@ -67,6 +68,13 @@ pub fn error_message(err: &Error) -> String {
         Error::Tun(_) => gettext("Could not get permission for tunnel mode."),
         Error::TunDismissed => gettext("Tunnel mode needs your permission to route all traffic."),
         Error::InvalidOverride(_) => gettext("The custom configuration is not valid JSON."),
+    }
+}
+
+pub fn security_label(security: &Security) -> String {
+    match security.label() {
+        Some(name) => name.to_owned(),
+        None => gettext("No TLS"),
     }
 }
 
