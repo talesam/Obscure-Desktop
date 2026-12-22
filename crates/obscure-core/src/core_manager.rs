@@ -274,9 +274,14 @@ impl CoreManager {
     }
 
     pub fn is_installed(&self) -> bool {
-        self.xray_path().is_file()
-            && self.dir.join("geoip.dat").is_file()
-            && self.dir.join("geosite.dat").is_file()
+        self.xray_path().is_file() && self.missing_geo().is_empty()
+    }
+
+    fn missing_geo(&self) -> Vec<&'static str> {
+        GEO_FILES
+            .into_iter()
+            .filter(|f| !self.dir.join(f).is_file())
+            .collect()
     }
 
     /// Installed version tag (e.g. `v26.3.27`), if any.
@@ -341,10 +346,8 @@ impl CoreManager {
     /// On a failed download, a missing or different digest, a broken archive or a
     /// failed write. The previous installation stays in place.
     pub async fn install(&self, release: &Release, progress: impl FnMut(Progress)) -> Result<()> {
-        let missing: Vec<&'static str> = CORE_FILES
-            .into_iter()
-            .filter(|f| !GEO_FILES.contains(f) || !self.dir.join(f).is_file())
-            .collect();
+        let mut missing = self.missing_geo();
+        missing.insert(0, "xray");
         self.fetch(release, &self.dir, missing, progress).await
     }
 
@@ -482,17 +485,26 @@ impl CoreManager {
         let _ = std::fs::write(self.dir.join(stamp), b"");
     }
 
-    /// Installs the newest core if none is installed. Returns the version in
-    /// use.
+    /// Installs the newest core if none is installed, or the geo files that an
+    /// installed one lacks. Returns the version in use.
     ///
     /// # Errors
     ///
-    /// As [`CoreManager::latest_release`] and [`CoreManager::install`].
+    /// As [`CoreManager::latest_release`] and [`CoreManager::install`];
+    /// [`Error::GeoMissing`] when only geo files are missing and cannot be
+    /// downloaded.
     pub async fn ensure_installed(&self, mut progress: impl FnMut(Progress)) -> Result<String> {
-        if self.is_installed()
+        if self.xray_path().is_file()
             && let Some(version) = self.installed_version()
         {
             self.make_private();
+            for file in self.missing_geo() {
+                progress(Progress::Resolving);
+                self.fetch_geo(file).await.map_err(|e| Error::GeoMissing {
+                    file,
+                    source: Box::new(e),
+                })?;
+            }
             return Ok(version);
         }
         progress(Progress::Resolving);
@@ -719,7 +731,7 @@ impl CoreManager {
     ///
     /// On a failed download, a malformed or different digest or a failed write.
     pub async fn update_geo(&self) -> Result<()> {
-        let result = self.update_geo_from(&self.geo_base).await;
+        let result = self.fetch_all_geo().await;
         let retry = self.dir.join(GEO_RETRY_STAMP);
         match &result {
             Ok(()) => {
@@ -733,29 +745,33 @@ impl CoreManager {
         result
     }
 
-    async fn update_geo_from(&self, base: &str) -> Result<()> {
-        create_private_dir(&self.dir)?;
+    async fn fetch_all_geo(&self) -> Result<()> {
         for name in GEO_FILES {
-            let sum = self.small_text(&format!("{base}/{name}.sha256sum")).await?;
-            let expected = parse_sha256sum_line(&sum)
-                .ok_or_else(|| Error::MalformedDigest(name.to_owned()))?;
-            let (tmp, file) = TempFile::create(&self.dir, name, 0o644)?;
-            let url = format!("{base}/{name}");
-            let actual = self
-                .download(&url, MAX_GEO_SIZE, &tmp, file, |_, _| {})
-                .await?;
-            if actual != expected {
-                return Err(Error::Checksum {
-                    file: name.to_owned(),
-                    expected,
-                    actual,
-                });
-            }
-            tmp.persist(&self.dir.join(name))?;
-            sync_dir(&self.dir);
+            self.fetch_geo(name).await?;
         }
         let stamp = self.dir.join(GEO_STAMP);
-        std::fs::write(&stamp, b"").map_err(|e| Error::io(&stamp, e))?;
+        std::fs::write(&stamp, b"").map_err(|e| Error::io(&stamp, e))
+    }
+
+    async fn fetch_geo(&self, name: &'static str) -> Result<()> {
+        create_private_dir(&self.dir)?;
+        let url = format!("{}/{name}", self.geo_base);
+        let sum = self.small_text(&format!("{url}.sha256sum")).await?;
+        let expected =
+            parse_sha256sum_line(&sum).ok_or_else(|| Error::MalformedDigest(name.to_owned()))?;
+        let (tmp, file) = TempFile::create(&self.dir, name, 0o644)?;
+        let actual = self
+            .download(&url, MAX_GEO_SIZE, &tmp, file, |_, _| {})
+            .await?;
+        if actual != expected {
+            return Err(Error::Checksum {
+                file: name.to_owned(),
+                expected,
+                actual,
+            });
+        }
+        tmp.persist(&self.dir.join(name))?;
+        sync_dir(&self.dir);
         Ok(())
     }
 }
@@ -1534,6 +1550,46 @@ mod tests {
             left,
             vec![".geoip.dat.4000001.0.tmp", ".other.4000000.1.tmp"]
         );
+    }
+
+    #[tokio::test]
+    async fn missing_geo_file_fetched_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_installed_core(dir.path(), "v26.9.9");
+        std::fs::remove_file(dir.path().join("geosite.dat")).unwrap();
+        // The release list would fail too, so asking for it is an error.
+        let broken = file_server(vec![]).await;
+        let mgr = CoreManager::new(dir.path().to_path_buf(), "test")
+            .with_geo_base(&broken)
+            .with_releases_api(&broken, Duration::from_secs(5));
+        let err = mgr.ensure_installed(|_| {}).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::GeoMissing {
+                    file: "geosite.dat",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        let sum = hex::encode(Sha256::digest(b"daily")).into_bytes();
+        let good = file_server(vec![
+            ("/geosite.dat.sha256sum", sum),
+            ("/geosite.dat", b"daily".to_vec()),
+        ])
+        .await;
+        let mgr = mgr.with_geo_base(&good);
+        assert_eq!(mgr.ensure_installed(|_| {}).await.unwrap(), "v26.9.9");
+        assert_eq!(
+            std::fs::read(dir.path().join("geosite.dat")).unwrap(),
+            b"daily"
+        );
+        for kept in ["xray", "geoip.dat"] {
+            assert_eq!(std::fs::read(dir.path().join(kept)).unwrap(), b"x");
+        }
+        assert!(mgr.geo_needs_update(), "the other file was not refreshed");
     }
 
     #[tokio::test]

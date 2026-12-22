@@ -31,6 +31,11 @@ pub enum Error {
     MalformedDigest(String),
     #[error("{file} is larger than {max} bytes")]
     TooLarge { file: String, max: u64 },
+    #[error("{file} is missing and could not be downloaded: {source}")]
+    GeoMissing {
+        file: &'static str,
+        source: Box<Error>,
+    },
     #[error("archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("Xray core is not installed")]

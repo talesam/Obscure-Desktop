@@ -19,6 +19,10 @@ pub fn error_message(err: &Error) -> String {
         | Error::TooLarge { .. } => {
             gettext("Could not download the connection engine. Try again later.")
         }
+        Error::GeoMissing { file, .. } => gettext(
+            "The engine is missing the file %s, and it could not be downloaded. Check your internet connection.",
+        )
+        .replace("%s", file),
         Error::Checksum { .. } => gettext(
             "The downloaded file is corrupted. It will be downloaded again on the next attempt.",
         ),
