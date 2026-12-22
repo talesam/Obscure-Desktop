@@ -11,12 +11,8 @@ built with Rust, GTK4 and libadwaita.
 
 [![CI](https://github.com/talesam/Obscure-Desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/talesam/Obscure-Desktop/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![GTK4](https://img.shields.io/badge/GTK-4.22-4a86cf?logo=gtk)](https://gtk.org/)
 [![libadwaita](https://img.shields.io/badge/libadwaita-1.9-9141ac)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
-[![Xray-core](https://img.shields.io/badge/engine-Xray--core-000000)](https://github.com/XTLS/Xray-core)
-[![Translations](https://img.shields.io/badge/languages-29-success)](po/LINGUAS)
-[![Platform](https://img.shields.io/badge/platform-Linux-lightgrey?logo=linux)](#installation)
 
 </div>
 
@@ -28,7 +24,7 @@ No protocol names on the main screen, no configuration files, no root.
 ## Highlights
 
 - **One button.** Connect / Disconnect is the whole main screen. Everything technical lives under *Advanced*.
-- **Works without root.** The default mode sets the desktop's system proxy (GNOME and KDE) and restores it when you disconnect, quit, or after a crash. A tunnel mode that routes *all* traffic is available and asks for your password once, through polkit.
+- **Works without root.** The default mode sets the desktop's system proxy (GNOME and KDE) and restores it when you disconnect, quit, or after a crash. A tunnel mode that routes *all* traffic is available; it asks for your password through polkit, and again after each engine update.
 - **Brings its own engine.** Xray-core is downloaded on first connection from the official release, verified with SHA‑256, and kept up to date: a new version is downloaded in the background and replaces the working one only after it accepts your configuration. Geo data is refreshed daily.
 - **Imports anything.** `vless://`, `vmess://`, `trojan://`, `ss://`, `wireguard://`, `socks://` links, subscription URLs, text files, QR codes from an image, from the clipboard or straight from the screen. Links clicked in a browser open in Obscure.
 - **Subscriptions as groups**, with traffic quota and expiry, refreshed automatically.
@@ -88,8 +84,8 @@ meson compile -C build
 ## Usage
 
 1. Press **+** (or `Ctrl+V` anywhere in the window) and paste a server link or a subscription URL.
-2. Choose **how to apply**: *System proxy* (default, no root), *Local proxy only* (127.0.0.1:2080), or *Tunnel* (all traffic, asks for permission once).
-3. Press **Connect**. The first time, Obscure downloads the engine (about 66 MB).
+2. Choose **how to apply**: *System proxy* (default, no root), *Local proxy only* (127.0.0.1:2080), or *Tunnel* (all traffic, asks for your password).
+3. Press **Connect**. The first time, Obscure downloads the engine (about 17 MB). The geo data, about 29 MB, is then refreshed once a day.
 
 Useful extras:
 
@@ -109,10 +105,10 @@ obscure (GTK4/libadwaita, unprivileged)
        ├─ reads traffic stats over gRPC, parses the access log
        └─ applies/restores the system proxy (GSettings, kioslaverc)
 obscure-helper (root via polkit, only for tunnel mode)
-  └─ grants CAP_NET_ADMIN/CAP_NET_RAW to the xray binary, path-validated
+  └─ grants CAP_NET_ADMIN/CAP_NET_RAW/CAP_NET_BIND_SERVICE to the xray binary, path-validated
 ```
 
-Xray runs as a separate process, downloaded at runtime; Obscure never runs as root and never uses setuid binaries.
+Xray runs as a separate process, downloaded at runtime; Obscure never runs as root and never makes a binary setuid.
 
 ## Supported protocols
 
@@ -120,10 +116,10 @@ Xray runs as a separate process, downloaded at runtime; Obscure never runs as ro
 |---|---|---|
 | VLESS | TCP, WebSocket, gRPC, XHTTP, HTTPUpgrade, mKCP | TLS, REALITY (XTLS Vision) |
 | VMess | TCP, WebSocket, gRPC, XHTTP, HTTPUpgrade, mKCP | TLS |
-| Trojan | TCP, WebSocket, gRPC | TLS |
+| Trojan | TCP, WebSocket, gRPC, XHTTP, HTTPUpgrade, mKCP | TLS, REALITY |
 | Shadowsocks | TCP/UDP | incl. 2022 ciphers |
 | WireGuard | — | — |
-| SOCKS5 / HTTP upstream | TCP | optional TLS |
+| SOCKS5 | TCP | optional TLS |
 
 ## Project layout
 
