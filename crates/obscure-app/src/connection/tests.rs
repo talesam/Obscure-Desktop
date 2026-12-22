@@ -7,6 +7,7 @@ use std::time::Instant;
 use obscure_core::links::parse_link;
 
 use super::*;
+use crate::humanize::override_port_message;
 
 /// Stands for Xray: listens on every inbound of the configuration. The probe
 /// inbounds answer while the file `server-answers` exists next to it, unless
@@ -377,6 +378,20 @@ fn own_configuration_connects_unchecked() {
         m.connect();
         until(5, || m.connected()).await;
         m.shutdown();
+    });
+}
+
+#[test]
+fn own_configuration_needs_the_local_port() {
+    in_own_home("own_configuration_needs_the_local_port", async |t| {
+        let m = t.manager(&[1001]);
+        m.set_config_override(m.generated_config_json());
+        m.imp().profiles.borrow_mut().local_port += 1;
+        let port = m.profiles().local_port;
+        m.connect();
+        until(5, || idle(&m)).await;
+        assert_eq!(m.last_error(), Some(override_port_message(port)));
+        assert_eq!(t.starts(), [0; 0]);
     });
 }
 

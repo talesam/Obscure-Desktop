@@ -12,7 +12,9 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gio, glib::clone};
 use obscure_core::access::{AccessEvent, parse_access_line};
-use obscure_core::config::{ConfigOptions, PROBE_TAGS, TUN_NAME, build, is_doh_address, with_api};
+use obscure_core::config::{
+    ConfigOptions, PROBE_TAGS, TUN_NAME, build, is_doh_address, listens_on, with_api,
+};
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
 use obscure_core::links::Server;
@@ -1766,7 +1768,13 @@ fn write_session_config(
     let ([api, first, second], held) = free_ports()?;
     let mut probe = None;
     let config = match &params.config_override {
-        Some(raw) => with_api(raw, api)?,
+        Some(raw) => {
+            let config = with_api(raw, api)?;
+            if !listens_on(&config, params.local_port) {
+                return Err(Error::OverridePort(params.local_port));
+            }
+            config
+        }
         None => {
             probe = Some([first, second]);
             let mut opts = ConfigOptions::new(server);

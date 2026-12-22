@@ -68,6 +68,8 @@ pub enum Error {
     TunDismissed,
     #[error("the custom configuration is not valid JSON: {0}")]
     InvalidOverride(String),
+    #[error("the custom configuration has no inbound on 127.0.0.1 port {0}")]
+    OverridePort(u16),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

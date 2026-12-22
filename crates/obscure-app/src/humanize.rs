@@ -4,6 +4,13 @@ use gettextrs::gettext;
 use obscure_core::Error;
 use obscure_core::links::Security;
 
+pub fn override_port_message(port: u16) -> String {
+    gettext(
+        "The configuration needs an inbound on 127.0.0.1 port %s, the local port in Preferences.",
+    )
+    .replace("%s", &port.to_string())
+}
+
 pub fn error_message(err: &Error) -> String {
     match err {
         Error::UnsupportedScheme(s) => {
@@ -71,6 +78,7 @@ pub fn error_message(err: &Error) -> String {
         ),
         Error::Tun(_) => gettext("Could not get permission for tunnel mode."),
         Error::TunDismissed => gettext("Tunnel mode needs your permission to route all traffic."),
+        Error::OverridePort(port) => override_port_message(*port),
         Error::InvalidOverride(_) => gettext("The custom configuration is not valid JSON."),
     }
 }
