@@ -170,7 +170,7 @@ impl Transport {
             Some(h) if h.eq_ignore_ascii_case("http") => Ok(Self::Tcp {
                 header_type,
                 path,
-                host: host.map(ascii_authorities).transpose()?,
+                host: host.map(ascii_authorities),
             }),
             Some(h) => Err(Error::MalformedLink(format!("unknown tcp header `{h}`"))),
         }
@@ -288,11 +288,7 @@ impl Server {
             Security::None => None,
         };
         for host in [Some(&mut self.address), sni].into_iter().flatten() {
-            if (!host.is_ascii() || host.contains('%'))
-                && let Ok(ascii) = parse_host(host)
-            {
-                *host = ascii;
-            }
+            *host = ascii_host_or_written(std::mem::take(host));
         }
     }
 
@@ -427,12 +423,7 @@ fn parse_url_like(link: &str) -> Result<Parsed> {
         .ok_or_else(|| Error::MalformedLink("missing host".into()))?
         .trim_start_matches('[')
         .trim_end_matches(']');
-    // The url crate percent-encodes the hosts of schemes it does not know.
-    let host = if host.contains('%') {
-        parse_host(host)?
-    } else {
-        host.to_owned()
-    };
+    let host = ascii_host(host.to_owned())?;
     let port = url
         .port()
         .filter(|port| *port != 0)
@@ -478,7 +469,9 @@ pub(crate) fn clean_name(name: &str) -> Option<String> {
         let last = clean.chars().next_back();
         // Joiners shape emoji and Persian or Indic words; between ASCII
         // letters they only hide.
-        let keep = if is_joiner(c) {
+        let keep = if is_tag(c) {
+            last.is_some_and(|l| l == '\u{1f3f4}' || is_tag(l))
+        } else if is_joiner(c) {
             last.is_some_and(|l| !l.is_ascii() && (is_base(l) || is_variation(l)))
                 && chars.peek().is_some_and(|n| !n.is_ascii() && is_base(*n))
         } else {
@@ -502,13 +495,19 @@ fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}')
 }
 
+/// The letters after a black flag that make it England's, Scotland's or
+/// Wales's.
+fn is_tag(c: char) -> bool {
+    matches!(c, '\u{e0020}'..='\u{e007f}')
+}
+
 /// Whether a joiner or a variation selector can apply to the character.
 fn is_base(c: char) -> bool {
-    !c.is_whitespace() && !is_joiner(c) && !is_variation(c)
+    !c.is_whitespace() && !is_joiner(c) && !is_variation(c) && !is_tag(c)
 }
 
 /// Characters that show nothing or reorder the text around them, except
-/// the joiners and the two selectors emoji use.
+/// the joiners, tags and the two selectors emoji use.
 fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(c,
@@ -518,7 +517,7 @@ fn is_invisible(c: char) -> bool {
             | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e001f}' | '\u{e0080}'..='\u{e0fff}')
 }
 
 pub(crate) fn name_or_default(name: &str, host: &str, port: u16) -> String {
@@ -560,37 +559,38 @@ fn decode_credential(s: &str) -> Result<String> {
         .map_err(|_| Error::MalformedLink("credentials are not text".into()))
 }
 
-fn parse_host(host: &str) -> Result<String> {
-    url::Host::parse(host)
+/// The form sent in DNS queries and TLS: an internationalized name in
+/// Punycode, an ASCII one as written. The url crate percent-encodes the
+/// hosts of schemes it does not know.
+fn ascii_host(host: String) -> Result<String> {
+    if host.is_ascii() && !host.contains('%') {
+        return Ok(host);
+    }
+    url::Host::parse(&host)
         .map(|h| h.to_string())
         .map_err(|e| Error::MalformedLink(format!("invalid host name: {e}")))
 }
 
-/// The form sent in DNS queries and TLS: an internationalized name in
-/// Punycode, an ASCII one as written.
-fn ascii_host(host: String) -> Result<String> {
-    if host.is_ascii() {
-        Ok(host)
-    } else {
-        parse_host(&host)
-    }
+/// [`ascii_host`], but a name that cannot be converted stays as written.
+fn ascii_host_or_written(host: String) -> String {
+    ascii_host(host.clone()).unwrap_or(host)
 }
 
-/// [`ascii_host`] for a comma-separated list of hosts with optional ports.
-fn ascii_authorities(list: String) -> Result<String> {
+/// [`ascii_host_or_written`] for a comma-separated list of hosts with optional ports.
+fn ascii_authorities(list: String) -> String {
     if list.is_ascii() {
-        return Ok(list);
+        return list;
     }
     let converted: Vec<String> = split_list(&list)
         .into_iter()
         .map(|item| match item.rsplit_once(':') {
             Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-                Ok(format!("{}:{port}", ascii_host(host.to_owned())?))
+                format!("{}:{port}", ascii_host_or_written(host.to_owned()))
             }
-            _ => ascii_host(item),
+            _ => ascii_host_or_written(item),
         })
-        .collect::<Result<_>>()?;
-    Ok(converted.join(","))
+        .collect();
+    converted.join(",")
 }
 
 fn encode(s: &str) -> String {
@@ -619,7 +619,7 @@ fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
         "grpc" | "gun" => Transport::Grpc {
             service_name: opt(q, "serviceName"),
             mode: opt(q, "mode"),
-            authority: opt(q, "authority").map(ascii_authorities).transpose()?,
+            authority: opt(q, "authority").map(ascii_authorities),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: opt(q, "path"),
@@ -653,7 +653,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
     Ok(match kind.to_ascii_lowercase().as_str() {
         "none" | "" => Security::None,
         "tls" | "xtls" => Security::Tls {
-            sni: opt(q, "sni").map(ascii_host).transpose()?,
+            sni: opt(q, "sni").map(ascii_host_or_written),
             alpn: opt(q, "alpn").map(|a| split_list(&a)).unwrap_or_default(),
             fingerprint: opt(q, "fp"),
             allow_insecure: is_truthy(
@@ -665,7 +665,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
             verify_peer_cert_by_name: opt(q, "vcn"),
         },
         "reality" => Security::Reality {
-            sni: opt(q, "sni").map(ascii_host).transpose()?,
+            sni: opt(q, "sni").map(ascii_host_or_written),
             fingerprint: opt(q, "fp"),
             public_key: opt(q, "pbk")
                 .ok_or_else(|| Error::MalformedLink("reality link without `pbk`".into()))?,
@@ -982,8 +982,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
             mode: header_type,
             authority: non_empty(&j.authority)
                 .or_else(|| non_empty(&j.host))
-                .map(ascii_authorities)
-                .transpose()?,
+                .map(ascii_authorities),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: non_empty(&j.path),
@@ -1004,7 +1003,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
     };
     let security = match j.tls.trim().to_ascii_lowercase().as_str() {
         "tls" | "xtls" => Security::Tls {
-            sni: non_empty(&j.sni).map(ascii_host).transpose()?,
+            sni: non_empty(&j.sni).map(ascii_host_or_written),
             alpn: split_list(&j.alpn),
             fingerprint: non_empty(&j.fp),
             allow_insecure: is_truthy(Some(&j.allow_insecure)),
@@ -1176,7 +1175,9 @@ fn parse_shadowsocks(link: &str) -> Result<Server> {
         let (userinfo, endpoint) = inner.trim().rsplit_once('@').ok_or_else(|| {
             Error::MalformedLink("legacy ss link without `method:password@host:port`".into())
         })?;
-        let p = parse_url_like(&format!("ss://{endpoint}?{query}#{frag}"))?;
+        let endpoint = endpoint.split('#').next().unwrap_or_default();
+        let separator = if endpoint.contains('?') { '&' } else { '?' };
+        let p = parse_url_like(&format!("ss://{endpoint}{separator}{query}#{frag}"))?;
         return shadowsocks_server(&p, userinfo);
     }
     let p = parse_url_like(link)?;
@@ -2247,5 +2248,67 @@ mod tests {
             let error = legacy(tail).unwrap_err().to_string();
             assert!(!error.contains("base64"), "{tail}: {error}");
         }
+    }
+
+    #[test]
+    fn unconvertible_host_names_stay_written() {
+        let s = parse_link(&format!(
+            "vless://{UUID}@h.example:80?headerType=http&host=é/é,münchen.example&security=tls&sni=é/é"
+        ))
+        .unwrap();
+        assert!(matches!(&s.transport, Transport::Tcp { host, .. }
+            if host.as_deref() == Some("é/é,xn--mnchen-3ya.example")));
+        assert!(matches!(&s.security, Security::Tls { sni, .. }
+            if sni.as_deref() == Some("é/é")));
+        assert_eq!(parse_link(&to_link(&s)).unwrap(), s);
+        let s = parse_link(&format!(
+            "vless://{UUID}@h.example:80?type=grpc&authority=é/é"
+        ))
+        .unwrap();
+        assert!(matches!(&s.transport, Transport::Grpc { authority, .. }
+            if authority.as_deref() == Some("é/é")));
+        assert!(parse_link(&format!("vless://{UUID}@é%2Fé:80")).is_err());
+    }
+
+    #[test]
+    fn encoded_hosts_settle_when_parsed() {
+        let mut s = vmess(&format!(
+            r#"{{"add":"m%C3%BCnchen.example","port":443,"id":"{UUID}","tls":"tls","sni":"b%C3%BCcher.example"}}"#
+        ))
+        .unwrap();
+        assert_eq!(s.address, "xn--mnchen-3ya.example");
+        let parsed = s.clone();
+        s.repair_hosts();
+        assert_eq!(s, parsed);
+    }
+
+    #[test]
+    fn legacy_endpoint_cannot_hide_plugin() {
+        let legacy = |endpoint: &str, tail: &str| {
+            let inner = STANDARD.encode(format!("aes-256-gcm:pw@{endpoint}"));
+            parse_link(&format!("ss://{inner}{tail}"))
+        };
+        for (endpoint, tail) in [
+            ("h.example:1#x", "?plugin=obfs-local"),
+            ("h.example:1#x", "?type=ws#N"),
+            ("h.example:1/?a=b", "?plugin=obfs-local"),
+            ("h.example:1/?plugin=obfs-local#x", "?a=b"),
+        ] {
+            assert!(legacy(endpoint, tail).is_err(), "{endpoint} {tail}");
+        }
+        assert_eq!(legacy("h.example:1#x", "#N").unwrap().name, "N");
+    }
+
+    #[test]
+    fn flag_tags_survive_cleaning() {
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let name = format!("{england} London");
+        assert_eq!(clean_name(&name).as_deref(), Some(name.as_str()));
+        assert_eq!(clean_name("a\u{e0067}b\u{e0062}").as_deref(), Some("ab"));
+        assert_eq!(
+            clean_name("é\u{200d}\u{e0067}b").as_deref(),
+            Some("éb"),
+            "a joiner before a dropped tag"
+        );
     }
 }

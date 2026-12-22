@@ -1,0 +1,7 @@
+vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@g.example:443?type=grpc&serviceName=svc&authority=br.example&security=tls#gRPC%20A
+vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3MgZ1JQQyBBIiwiYWRkIjoidmcuZXhhbXBsZSIsInBvcnQiOiI0NDMiLCJpZCI6IjJiMWU0YTNjLTZmN2QtNGU4YS05YjBjLTFkMmUzZjRhNWI2YyIsImFpZCI6IjAiLCJuZXQiOiJncnBjIiwidHlwZSI6Imd1biIsImhvc3QiOiJici5leGFtcGxlIiwicGF0aCI6InN2YyIsInRscyI6InRscyJ9
+vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@t.example:80?type=tcp&headerType=http&host=br.example&path=%2Fp#TCP%20A
+vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@g.example:443?type=grpc&serviceName=svc&authority=us.example&security=tls#gRPC%20B
+vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3MgZ1JQQyBCIiwiYWRkIjoidmcuZXhhbXBsZSIsInBvcnQiOiI0NDMiLCJpZCI6IjJiMWU0YTNjLTZmN2QtNGU4YS05YjBjLTFkMmUzZjRhNWI2YyIsImFpZCI6IjAiLCJuZXQiOiJncnBjIiwidHlwZSI6Imd1biIsImhvc3QiOiJ1cy5leGFtcGxlIiwicGF0aCI6InN2YyIsInRscyI6InRscyJ9
+vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@t.example:80?type=tcp&headerType=http&host=us.example&path=%2Fp#TCP%20B
+vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@münchen.example:443?security=tls&sni=b%C3%BCcher.example#IDN

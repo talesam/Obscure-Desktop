@@ -2,9 +2,9 @@
   "version": 1,
   "servers": [
     {
-      "id": "a7fef690-555c-41a2-bb63-abba9190b92b",
-      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
-      "name": "gRPC",
+      "id": "f46025ed-0cc8-4c8e-8140-aeb7d28add5a",
+      "group": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
+      "name": "gRPC A",
       "protocol": "vless",
       "address": "g.example",
       "port": 443,
@@ -22,9 +22,9 @@
       }
     },
     {
-      "id": "b066064e-8621-4dd4-ae7f-e9836272345a",
-      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
-      "name": "VMess gRPC",
+      "id": "60f67484-e4af-4e6d-9f77-930bc612b193",
+      "group": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
+      "name": "VMess gRPC A",
       "protocol": "vmess",
       "address": "vg.example",
       "port": 443,
@@ -45,9 +45,9 @@
       }
     },
     {
-      "id": "e06617f6-6b07-4652-85a0-4ff0f829d9c9",
-      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
-      "name": "TCP",
+      "id": "cdc1d754-b0c5-4afa-a438-29544a1f40a3",
+      "group": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
+      "name": "TCP A",
       "protocol": "vless",
       "address": "t.example",
       "port": 80,
@@ -64,8 +64,70 @@
       }
     },
     {
-      "id": "b8ae7ba3-5fca-4645-bc03-c450965e609f",
-      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
+      "id": "c5c85b73-4f2f-4e7c-be82-ab30a56f7e24",
+      "group": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
+      "name": "gRPC B",
+      "protocol": "vless",
+      "address": "g.example",
+      "port": 443,
+      "auth": {
+        "kind": "vless",
+        "uuid": "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c"
+      },
+      "transport": {
+        "kind": "grpc",
+        "service_name": "svc"
+      },
+      "security": {
+        "kind": "tls",
+        "allow_insecure": false
+      }
+    },
+    {
+      "id": "972244c5-7fd7-4bbb-b67b-a2e6ee2d175c",
+      "group": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
+      "name": "VMess gRPC B",
+      "protocol": "vmess",
+      "address": "vg.example",
+      "port": 443,
+      "auth": {
+        "kind": "vmess",
+        "uuid": "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c",
+        "alter_id": 0,
+        "security": "auto"
+      },
+      "transport": {
+        "kind": "grpc",
+        "service_name": "svc",
+        "mode": "gun"
+      },
+      "security": {
+        "kind": "tls",
+        "allow_insecure": false
+      }
+    },
+    {
+      "id": "f0920e6e-2d69-429c-8ba6-f3540bf64e5d",
+      "group": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
+      "name": "TCP B",
+      "protocol": "vless",
+      "address": "t.example",
+      "port": 80,
+      "auth": {
+        "kind": "vless",
+        "uuid": "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c"
+      },
+      "transport": {
+        "kind": "tcp",
+        "header_type": "http"
+      },
+      "security": {
+        "kind": "none"
+      }
+    },
+    {
+      "id": "c5ffc949-056a-4789-89fa-d2c72f570aa7",
+      "group": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
       "name": "IDN",
       "protocol": "vless",
       "address": "m%C3%BCnchen.example",
@@ -86,14 +148,14 @@
   ],
   "subscriptions": [
     {
-      "id": "94c36890-afaa-4b82-a4e0-01eb6b738504",
+      "id": "25ee80ac-9bf0-41b3-af01-12430e92ee59",
       "url": "https://x.example/sub",
       "name": "x.example",
-      "last_update": 1797963489,
+      "last_update": 1797965508,
       "update_interval": 86400
     }
   ],
-  "selected": "a7fef690-555c-41a2-bb63-abba9190b92b",
+  "selected": "f46025ed-0cc8-4c8e-8140-aeb7d28add5a",
   "auto_select": false,
   "apply_mode": "system_proxy",
   "route_preset": "smart",

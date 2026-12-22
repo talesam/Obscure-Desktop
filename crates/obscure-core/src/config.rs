@@ -1091,11 +1091,5 @@ mod tests {
             stream_settings(&grpc)["grpcSettings"]["authority"],
             "xn--mnchen-3ya.example"
         );
-        assert!(
-            parse_link(&format!(
-                "vless://{UUID}@h.example:80?headerType=http&host=é/é"
-            ))
-            .is_err()
-        );
     }
 }
