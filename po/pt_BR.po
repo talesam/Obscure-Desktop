@@ -484,6 +484,18 @@ msgstr "Escolha um servidor para conectar"
 msgid "Connecting…"
 msgstr "Conectando…"
 
+#: crates/obscure-app/src/connection.rs
+msgid "No answer. Trying another server…"
+msgstr "Sem resposta. Tentando outro servidor…"
+
+#: crates/obscure-app/src/connection.rs
+msgid "Trying to connect again. Until then, sites open without the protected connection."
+msgstr "Tentando conectar de novo. Até lá, os sites abrem sem a conexão protegida."
+
+#: crates/obscure-app/src/connection.rs
+msgid "The system proxy could not be turned off, so sites may not open. Turn it off in the network settings of your system."
+msgstr "Não foi possível desligar o proxy do sistema, e os sites podem não abrir. Desligue-o nas configurações de rede do sistema."
+
 #: crates/obscure-app/src/connection.rs:992
 msgid "Disconnecting…"
 msgstr "Desconectando…"
