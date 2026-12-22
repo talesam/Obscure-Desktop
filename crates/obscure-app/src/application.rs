@@ -207,7 +207,7 @@ impl ObscureApplication {
     fn setup_global_shortcut(&self) {
         // Stop signal of the running portal session, if any.
         let running: Rc<RefCell<Option<tokio::sync::oneshot::Sender<()>>>> = Rc::default();
-        let apply = move |app: &Self| {
+        let apply = move |app: &Self, at_start: bool| {
             let enabled = app.settings().boolean("global-shortcut");
             if !enabled {
                 if let Some(stop) = running.borrow_mut().take() {
@@ -221,23 +221,28 @@ impl ObscureApplication {
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
             running.replace(Some(stop_tx));
             let (tx, rx) = async_channel::unbounded::<()>();
-            crate::runtime::runtime().spawn(async move {
-                if let Err(e) = crate::shortcuts::run(tx, stop_rx).await {
-                    tracing::warn!("global shortcut unavailable: {e}");
-                }
-            });
+            let session = crate::runtime::runtime().spawn(crate::shortcuts::run(tx, stop_rx));
             let app = app.clone();
-            // Ends when the session task drops `tx`.
+            let running = running.clone();
             glib::spawn_future_local(async move {
+                // Ends when the session drops `tx`.
                 while rx.recv().await.is_ok() {
                     app.manager().toggle();
                 }
+                let Ok(Err(e)) = session.await else { return };
+                tracing::warn!("global shortcut unavailable: {e}");
+                running.take();
+                // At start the portal may only be late: the preference stays
+                // for the next one.
+                if !at_start || matches!(e, ashpd::Error::Response(_)) {
+                    let _ = app.settings().set_boolean("global-shortcut", false);
+                }
             });
         };
-        apply(self);
+        apply(self, true);
         let app = self.clone();
         self.settings()
-            .connect_changed(Some("global-shortcut"), move |_, _| apply(&app));
+            .connect_changed(Some("global-shortcut"), move |_, _| apply(&app, false));
     }
 
     /// Desktop notifications for connection events. Routine events are

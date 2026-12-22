@@ -9,14 +9,15 @@ use gettextrs::gettext;
 pub const SHORTCUT_ID: &str = "toggle-connection";
 
 /// Registers the shortcut and forwards each activation to `tx`. Returns
-/// when the portal session ends or `stop` fires (the session is closed, so
-/// turning the preference off and on never leaves two sessions behind).
+/// `Ok` once `stop` fires (the session is closed, so turning the preference
+/// off and on never leaves two sessions behind), else why the shortcut does
+/// not work or ended.
 pub async fn run(
     tx: async_channel::Sender<()>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
-) -> Result<(), String> {
+) -> Result<(), ashpd::Error> {
     tokio::select! {
-        r = serve(tx) => r,
+        r = serve(tx) => r.and(Err(ashpd::Error::NoResponse)),
         _ = &mut stop => Ok(()),
     }
 }
@@ -34,27 +35,21 @@ impl Drop for CloseOnDrop {
     }
 }
 
-async fn serve(tx: async_channel::Sender<()>) -> Result<(), String> {
-    let portal = GlobalShortcuts::new().await.map_err(|e| e.to_string())?;
+async fn serve(tx: async_channel::Sender<()>) -> Result<(), ashpd::Error> {
+    let portal = GlobalShortcuts::new().await?;
     let guard = CloseOnDrop(Some(
         portal
             .create_session(CreateSessionOptions::default())
-            .await
-            .map_err(|e| e.to_string())?,
+            .await?,
     ));
     let session = guard.0.as_ref().expect("session set above");
     let shortcut = NewShortcut::new(SHORTCUT_ID, gettext("Connect or disconnect Obscure"))
         .preferred_trigger(Some("<Super><Alt>o"));
     portal
         .bind_shortcuts(session, &[shortcut], None, BindShortcutsOptions::default())
-        .await
-        .map_err(|e| e.to_string())?
-        .response()
-        .map_err(|e| e.to_string())?;
-    let mut activated = portal
-        .receive_activated()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?
+        .response()?;
+    let mut activated = portal.receive_activated().await?;
     while let Some(ev) = activated.next().await {
         if ev.shortcut_id() == SHORTCUT_ID && tx.send(()).await.is_err() {
             break;
