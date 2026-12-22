@@ -19,6 +19,10 @@ mod imp {
     #[template(resource = "/io/github/talesam/Obscure/ui/connections-dialog.ui")]
     pub struct ConnectionsDialog {
         #[template_child]
+        pub copy_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub clear_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub pause_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub counter_label: TemplateChild<gtk::Label>,
@@ -85,6 +89,10 @@ mod imp {
             self.text_view.buffer().set_text("");
             self.missed.set(0);
             self.obj().set_count(0);
+            self.copy_button.set_sensitive(false);
+            self.clear_button.set_sensitive(false);
+            // The button that had the focus cannot keep it.
+            self.obj().child_focus(gtk::DirectionType::TabForward);
         }
     }
 
@@ -206,7 +214,7 @@ impl ConnectionsDialog {
             (_, "direct") => ("→", "direct", gettext("direct")),
             (_, "proxy") => ("→", "proxy", gettext("via server")),
             // DNS-over-HTTPS lookups are logged as `[local]`.
-            (_, "local") => ("→", "direct", gettext("DNS lookup")),
+            (_, "") if ev.inbound == "local" => ("→", "direct", gettext("DNS lookup")),
             (_, other) => ("→", "direct", other.to_owned()),
         };
         let net = ev.network.as_deref().unwrap_or("").to_uppercase();
@@ -224,6 +232,8 @@ impl ConnectionsDialog {
             buffer.insert_with_tags_by_name(end, &format!("{}  ", ev.time), &["time"]);
             buffer.insert_with_tags_by_name(end, &line, &[tag]);
         });
+        imp.copy_button.set_sensitive(true);
+        imp.clear_button.set_sensitive(true);
     }
 
     fn set_count(&self, count: usize) {

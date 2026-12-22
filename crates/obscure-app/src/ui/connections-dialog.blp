@@ -17,14 +17,16 @@ template $ObscureConnectionsDialog: Adw.Dialog {
       }
 
       [start]
-      Button {
+      Button copy_button {
+        sensitive: false;
         icon-name: "edit-copy-symbolic";
         tooltip-text: _("Copy");
         clicked => $on_copy_clicked() swapped;
       }
 
       [start]
-      Button {
+      Button clear_button {
+        sensitive: false;
         icon-name: "edit-clear-all-symbolic";
         tooltip-text: _("Clear");
         clicked => $on_clear_clicked() swapped;
