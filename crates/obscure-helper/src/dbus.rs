@@ -92,13 +92,21 @@ async fn check_authorization(
         )
         .await
         .map_err(|e| zbus::fdo::Error::Failed(format!("polkit: {e}")))?;
-    let (authorized, _challenge, _) = reply.0;
-    if authorized {
-        Ok(())
-    } else {
-        Err(zbus::fdo::Error::AccessDenied(
+    let (authorized, challenge, _) = reply.0;
+    decide(authorized, challenge)
+}
+
+/// Only an outright yes counts. A challenge means that authentication is still
+/// missing, for example because no agent could ask for it.
+fn decide(authorized: bool, challenge: bool) -> zbus::fdo::Result<()> {
+    match (authorized, challenge) {
+        (true, false) => Ok(()),
+        (_, true) => Err(zbus::fdo::Error::AccessDenied(
+            "authentication is required".into(),
+        )),
+        (false, false) => Err(zbus::fdo::Error::AccessDenied(
             "not authorised by polkit".into(),
-        ))
+        )),
     }
 }
 
@@ -145,6 +153,20 @@ async fn wait_idle(activity: &tokio::sync::Notify, idle: std::time::Duration) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn polkit_answers() {
+        assert!(decide(true, false).is_ok());
+        for (authorized, challenge) in [(false, false), (false, true), (true, true)] {
+            assert!(
+                matches!(
+                    decide(authorized, challenge),
+                    Err(zbus::fdo::Error::AccessDenied(_))
+                ),
+                "authorized {authorized}, challenge {challenge}"
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn idle_timer_restarts_on_activity() {
