@@ -261,7 +261,7 @@ pub struct Server {
 impl Server {
     /// Human-friendly fallback name when the link carries none.
     pub fn default_name(address: &str, port: u16) -> String {
-        format!("{address}:{port}")
+        clean_name(&format!("{address}:{port}")).unwrap_or_default()
     }
 
     /// The address as written in URLs and `host:port` pairs: IPv6
@@ -395,7 +395,7 @@ struct Parsed {
     host: String,
     port: u16,
     query: HashMap<String, String>,
-    name: Option<String>,
+    name: String,
 }
 
 fn parse_url_like(link: &str) -> Result<Parsed> {
@@ -420,11 +420,7 @@ fn parse_url_like(link: &str) -> Result<Parsed> {
         None => decode(url.username()),
     };
     let query = parse_query(url.query().unwrap_or_default());
-    let name = url
-        .fragment()
-        .map(decode)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let name = decode(url.fragment().unwrap_or_default());
     Ok(Parsed {
         userinfo,
         host,
@@ -437,12 +433,30 @@ fn parse_url_like(link: &str) -> Result<Parsed> {
 impl Parsed {
     /// The link's name, or `host:port` when it carries none.
     fn name(&self) -> String {
-        name_or_default(self.name.clone(), &self.host, self.port)
+        name_or_default(&self.name, &self.host, self.port)
     }
 }
 
-fn name_or_default(name: Option<String>, host: &str, port: u16) -> String {
-    name.unwrap_or_else(|| Server::default_name(host, port))
+/// Longest name kept for a server or a subscription: the interface shows
+/// names whole, and links and panels supply them.
+pub const MAX_NAME_CHARS: usize = 100;
+
+/// A name safe to show: without control characters, line separators or
+/// text direction overrides, at most [`MAX_NAME_CHARS`] long. `None` if
+/// nothing is left.
+pub(crate) fn clean_name(name: &str) -> Option<String> {
+    let visible: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let cut: String = visible.trim().chars().take(MAX_NAME_CHARS).collect();
+    Some(cut.trim_end().to_owned()).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn name_or_default(name: &str, host: &str, port: u16) -> String {
+    clean_name(name).unwrap_or_else(|| Server::default_name(host, port))
 }
 
 /// Splits a query string into decoded pairs. Unlike form decoding
@@ -911,7 +925,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
         _ => Security::None,
     };
     Ok(Server {
-        name: name_or_default(non_empty(&j.ps), &address, port),
+        name: name_or_default(&j.ps, &address, port),
         protocol: Protocol::Vmess,
         address,
         port,
@@ -1975,5 +1989,33 @@ mod tests {
             assert!(matches!(link(text).unwrap().auth,
                 Auth::Wireguard { reserved, .. } if reserved == bytes));
         }
+    }
+
+    #[test]
+    fn hostile_names_are_cleaned() {
+        let name_of = |fragment: &str| {
+            let s = parse_link(&format!("vless://{UUID}@h.example:443#{fragment}")).unwrap();
+            assert_eq!(parse_link(&to_link(&s)).unwrap(), s, "{fragment}");
+            s.name
+        };
+        assert_eq!(name_of("%00A%0AB%1B%E2%80%AEC%7F%20"), "ABC");
+        assert_eq!(name_of("%0A%00"), "h.example:443");
+        assert_eq!(name_of("%F0%9F%87%A7%F0%9F%87%B7%20Rio"), "🇧🇷 Rio");
+        let long = name_of(&"é".repeat(2500));
+        assert_eq!(long, "é".repeat(MAX_NAME_CHARS));
+
+        let s = vmess(&format!(
+            r#"{{"ps":"a\u0007{0}","add":"{0}.example","port":1,"id":"{UUID}"}}"#,
+            "x".repeat(300)
+        ))
+        .unwrap();
+        assert_eq!(s.name.chars().count(), MAX_NAME_CHARS);
+        assert!(s.name.starts_with("ax"));
+        let s = vmess(&format!(
+            r#"{{"add":"{}.example","port":1,"id":"{UUID}"}}"#,
+            "x".repeat(300)
+        ))
+        .unwrap();
+        assert_eq!(s.name.chars().count(), MAX_NAME_CHARS);
     }
 }

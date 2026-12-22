@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{Error, Result};
-use crate::links::{Server, decode_base64_lenient, parse_many};
+use crate::links::{Server, clean_name, decode_base64_lenient, parse_many};
 
 /// Quota information from `subscription-userinfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -110,17 +110,15 @@ fn looks_like_clash_yaml(text: &str) -> bool {
     })
 }
 
-/// Decodes `profile-title`, which may be `base64:<...>`.
+/// Decodes `profile-title`, which may be `base64:<...>`, into a name safe
+/// to show.
 pub fn decode_title(header: &str) -> Option<String> {
     let h = header.trim();
-    if h.is_empty() {
-        return None;
-    }
     if let Some(b64) = h.strip_prefix("base64:") {
         return decode_base64_lenient(b64)
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
+            .and_then(|bytes| clean_name(&String::from_utf8_lossy(&bytes)));
     }
-    Some(h.to_owned())
+    clean_name(h)
 }
 
 /// Largest subscription body accepted.
@@ -299,6 +297,15 @@ mod tests {
             Some("Olá")
         );
         assert_eq!(decode_title(""), None);
+        assert_eq!(decode_title("base64:"), None);
+        assert_eq!(
+            decode_title(&format!("base64:{}", STANDARD.encode("My\n\u{202e}Sub"))).as_deref(),
+            Some("MySub")
+        );
+        assert_eq!(
+            decode_title(&"t".repeat(700)).map(|t| t.len()),
+            Some(crate::links::MAX_NAME_CHARS)
+        );
     }
 
     /// Minimal one-shot HTTP server returning `response` verbatim.

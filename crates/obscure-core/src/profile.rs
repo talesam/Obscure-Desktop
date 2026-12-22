@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::links::Server;
+use crate::links::{Server, clean_name, name_or_default};
 use crate::subscription::{Fetched, UserInfo};
 
 pub const CURRENT_VERSION: u32 = 1;
@@ -291,6 +291,18 @@ impl Profiles {
         } else {
             self.version = CURRENT_VERSION;
         }
+        for Server {
+            name,
+            address,
+            port,
+            ..
+        } in self.servers.iter_mut().map(|e| &mut e.server)
+        {
+            *name = name_or_default(name, address, *port);
+        }
+        for sub in &mut self.subscriptions {
+            sub.name = clean_name(&sub.name).unwrap_or_else(|| default_subscription_name(&sub.url));
+        }
         // Drop servers whose subscription no longer exists.
         let ids: HashSet<&str> = self.subscriptions.iter().map(|s| s.id.as_str()).collect();
         self.servers
@@ -329,7 +341,7 @@ impl Profiles {
         let name = fetched
             .title
             .clone()
-            .unwrap_or_else(|| host_of(url).unwrap_or_else(|| url.to_owned()));
+            .unwrap_or_else(|| default_subscription_name(url));
         self.subscriptions.push(Subscription {
             id: id.clone(),
             url: fetched.new_url.clone().unwrap_or_else(|| url.to_owned()),
@@ -448,13 +460,12 @@ impl Profiles {
 
     /// Renames a server; returns `false` if it does not exist or the name is blank.
     pub fn rename(&mut self, id: &str, name: &str) -> bool {
-        let name = name.trim();
-        if name.is_empty() {
+        let Some(name) = clean_name(name) else {
             return false;
-        }
+        };
         match self.servers.iter_mut().find(|e| e.id == id) {
             Some(e) => {
-                e.server.name = name.to_owned();
+                e.server.name = name;
                 true
             }
             None => false,
@@ -480,14 +491,17 @@ impl Profiles {
     }
 }
 
-fn host_of(url: &str) -> Option<String> {
-    url::Url::parse(url).ok()?.host_str().map(str::to_owned)
+fn default_subscription_name(url: &str) -> String {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned));
+    clean_name(host.as_deref().unwrap_or(url)).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::links::parse_link;
+    use crate::links::{MAX_NAME_CHARS, parse_link};
 
     #[test]
     fn corrupt_file_is_moved_aside_not_overwritten() {
@@ -741,5 +755,27 @@ mod tests {
         assert!(p.rename(&id, "  New name "));
         assert_eq!(p.servers[0].server.name, "New name");
         assert!(!p.rename("nope", "x"));
+    }
+
+    #[test]
+    fn saved_names_are_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut p = Profiles::default();
+        p.add_subscription("https://panel.example/sub", &fetched(&[1, 2]));
+        p.servers[0].server.name = "x".repeat(2500);
+        p.servers[1].server.name = "\n".into();
+        p.subscriptions[0].name = format!("\u{7}{}", "y".repeat(2500));
+        p.save(&path).unwrap();
+        let p = Profiles::load(&path).unwrap();
+        assert_eq!(p.servers[0].server.name, "x".repeat(MAX_NAME_CHARS));
+        assert_eq!(p.servers[1].server.name, "h2.example:2");
+        assert_eq!(p.subscriptions[0].name, "y".repeat(MAX_NAME_CHARS));
+
+        let mut p = p;
+        let id = p.servers[0].id.clone();
+        assert!(p.rename(&id, &"z\n".repeat(2500)));
+        assert_eq!(p.servers[0].server.name, "z".repeat(MAX_NAME_CHARS));
+        assert!(!p.rename(&id, "\u{202e}\n"));
     }
 }
