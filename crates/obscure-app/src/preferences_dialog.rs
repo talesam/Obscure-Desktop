@@ -190,6 +190,7 @@ impl PreferencesDialog {
         let rules = imp.rules.borrow().clone();
         for (i, rule) in rules.iter().enumerate() {
             let row = adw::ActionRow::builder()
+                .use_markup(false)
                 .title(&rule.pattern)
                 .subtitle(target_label(rule.target))
                 .build();

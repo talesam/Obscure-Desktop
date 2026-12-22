@@ -390,7 +390,8 @@ impl ObscureWindow {
     }
 
     pub fn toast(&self, text: &str) {
-        self.imp().toast_overlay.add_toast(adw::Toast::new(text));
+        let toast = adw::Toast::builder().title(text).use_markup(false).build();
+        self.imp().toast_overlay.add_toast(toast);
     }
 
     /// Wires manager properties to widgets.
@@ -503,7 +504,7 @@ impl ObscureWindow {
         let sub = item
             .downcast_ref::<SubscriptionObject>()
             .expect("SubscriptionObject");
-        let row = adw::ActionRow::new();
+        let row = adw::ActionRow::builder().use_markup(false).build();
         sub.bind_property("name", &row, "title")
             .sync_create()
             .build();
@@ -649,7 +650,10 @@ impl ObscureWindow {
 
     fn build_server_row(&self, item: &glib::Object) -> gtk::Widget {
         let server = item.downcast_ref::<ServerObject>().expect("ServerObject");
-        let row = adw::ActionRow::builder().activatable(true).build();
+        let row = adw::ActionRow::builder()
+            .activatable(true)
+            .use_markup(false)
+            .build();
         server
             .bind_property("name", &row, "title")
             .sync_create()
