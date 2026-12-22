@@ -160,14 +160,19 @@ impl Transport {
         host: None,
     };
 
-    fn tcp(header_type: Option<String>, path: Option<String>, host: Option<String>) -> Self {
-        let http = header_type
-            .as_deref()
-            .is_some_and(|h| h.eq_ignore_ascii_case("http"));
-        Self::Tcp {
-            header_type,
-            path: path.filter(|_| http),
-            host: host.filter(|_| http),
+    fn tcp(
+        header_type: Option<String>,
+        path: Option<String>,
+        host: Option<String>,
+    ) -> Result<Self> {
+        match &header_type {
+            None => Ok(Self::PLAIN_TCP),
+            Some(h) if h.eq_ignore_ascii_case("http") => Ok(Self::Tcp {
+                header_type,
+                path,
+                host,
+            }),
+            Some(h) => Err(Error::MalformedLink(format!("unknown tcp header `{h}`"))),
         }
     }
 
@@ -430,6 +435,7 @@ fn parse_url_like(link: &str) -> Result<Parsed> {
     };
     let port = url
         .port()
+        .filter(|port| *port != 0)
         .ok_or_else(|| Error::MalformedLink("missing port".into()))?;
     // `user:pass@host` is split by the url crate; join it back (Shadowsocks).
     let userinfo = match url.password() {
@@ -536,7 +542,7 @@ fn unsupported_transport(kind: &str) -> Error {
 
 fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
     let kind = opt(q, "type").unwrap_or_else(|| "tcp".into());
-    let header_type = opt(q, "headerType").filter(|h| h != "none");
+    let header_type = opt(q, "headerType").filter(|h| !h.eq_ignore_ascii_case("none"));
     Ok(match kind.to_ascii_lowercase().as_str() {
         "ws" => Transport::Ws {
             path: opt(q, "path"),
@@ -563,7 +569,7 @@ fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
             seed: opt(q, "seed"),
             header_type,
         },
-        "tcp" | "raw" => Transport::tcp(header_type, opt(q, "path"), opt(q, "host")),
+        "tcp" | "raw" => Transport::tcp(header_type, opt(q, "path"), opt(q, "host"))?,
         other => return Err(unsupported_transport(other)),
     })
 }
@@ -895,8 +901,9 @@ fn parse_vmess(link: &str) -> Result<Server> {
     let address = ascii_host(address)?;
     let port = value_to_u32(&j.port)
         .and_then(|p| u16::try_from(p).ok())
+        .filter(|port| *port != 0)
         .ok_or_else(|| Error::MalformedLink("vmess json without valid port".into()))?;
-    let header_type = non_empty(&j.header_type).filter(|h| h != "none");
+    let header_type = non_empty(&j.header_type).filter(|h| !h.eq_ignore_ascii_case("none"));
     let transport = match j.net.trim().to_ascii_lowercase().as_str() {
         "ws" => Transport::Ws {
             path: non_empty(&j.path),
@@ -921,7 +928,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
             seed: non_empty(&j.path),
             header_type,
         },
-        "" | "tcp" | "raw" => Transport::tcp(header_type, non_empty(&j.path), non_empty(&j.host)),
+        "" | "tcp" | "raw" => Transport::tcp(header_type, non_empty(&j.path), non_empty(&j.host))?,
         other => return Err(unsupported_transport(other)),
     };
     let security = match j.tls.trim().to_ascii_lowercase().as_str() {
@@ -1066,6 +1073,23 @@ fn parse_trojan(link: &str) -> Result<Server> {
 // ---------------------------------------------------------------------------
 // Shadowsocks
 
+/// The methods Xray builds an outbound for (`infra/conf/shadowsocks.go`).
+const SHADOWSOCKS_METHODS: [&str; 13] = [
+    "aes-128-gcm",
+    "aead_aes_128_gcm",
+    "aes-256-gcm",
+    "aead_aes_256_gcm",
+    "chacha20-poly1305",
+    "aead_chacha20_poly1305",
+    "chacha20-ietf-poly1305",
+    "xchacha20-poly1305",
+    "aead_xchacha20_poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
+
 fn parse_shadowsocks(link: &str) -> Result<Server> {
     let body = &link["ss://".len()..];
     // Legacy: ss://base64(method:password@host:port)#name
@@ -1099,7 +1123,13 @@ fn parse_shadowsocks(link: &str) -> Result<Server> {
 fn shadowsocks_server(p: &Parsed, userinfo: &str) -> Result<Server> {
     let (method, password) = userinfo
         .split_once(':')
+        .filter(|(_, password)| !password.is_empty())
         .ok_or_else(|| Error::MalformedLink("ss userinfo without `method:password`".into()))?;
+    if !SHADOWSOCKS_METHODS.contains(&method.to_ascii_lowercase().as_str()) {
+        return Err(Error::MalformedLink(format!(
+            "unsupported shadowsocks method `{method}`"
+        )));
+    }
     // Without its plugin (obfs, v2ray-plugin…) the server cannot be reached.
     if let Some(plugin) = opt(&p.query, "plugin") {
         let name = plugin.split(';').next().unwrap_or_default().trim();
@@ -2034,5 +2064,52 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(s.name.chars().count(), MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn links_xray_refuses_are_rejected() {
+        let ss = |credentials: &str| {
+            let userinfo = URL_SAFE_NO_PAD.encode(credentials);
+            parse_link(&format!("ss://{userinfo}@h.example:8388#S"))
+        };
+        for bad in [
+            "aes-256-gcm:",
+            "aes-192-gcm:pw",
+            "aes-256-cfb:pw",
+            "rc4-md5:pw",
+            "none:pw",
+            ":pw",
+        ] {
+            assert!(matches!(ss(bad), Err(Error::MalformedLink(_))), "{bad}");
+        }
+        for good in ["AES-128-GCM:pw", "xchacha20-ietf-poly1305:pw"] {
+            assert!(ss(good).is_ok(), "{good}");
+        }
+
+        let vless = |rest: &str| parse_link(&format!("vless://{UUID}@h.example:{rest}"));
+        for bad in ["0", "443?type=tcp&headerType=srtp", "443?headerType=bogus"] {
+            assert!(matches!(vless(bad), Err(Error::MalformedLink(_))), "{bad}");
+        }
+        assert_eq!(
+            vless("443?headerType=NONE").unwrap().transport,
+            Transport::PLAIN_TCP
+        );
+        assert!(matches!(
+            vless("443?headerType=HTTP&host=a.example")
+                .unwrap()
+                .transport,
+            Transport::Tcp { host: Some(_), .. }
+        ));
+        for fields in [
+            r#""port":0"#,
+            r#""port":"0""#,
+            r#""port":1,"net":"tcp","type":"srtp""#,
+        ] {
+            let json = format!(r#"{{"add":"h.example","id":"{UUID}",{fields}}}"#);
+            assert!(
+                matches!(vmess(&json), Err(Error::MalformedLink(_))),
+                "{fields}"
+            );
+        }
     }
 }
