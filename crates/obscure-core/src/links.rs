@@ -170,7 +170,7 @@ impl Transport {
             Some(h) if h.eq_ignore_ascii_case("http") => Ok(Self::Tcp {
                 header_type,
                 path,
-                host: host.map(sent_authorities),
+                host: host.map(ascii_authorities),
             }),
             Some(h) => Err(Error::MalformedLink(format!("unknown tcp header `{h}`"))),
         }
@@ -288,11 +288,7 @@ impl Server {
             Security::None => None,
         };
         for host in [Some(&mut self.address), sni].into_iter().flatten() {
-            if (!host.is_ascii() || host.contains('%'))
-                && let Ok(ascii) = parse_host(host)
-            {
-                *host = ascii;
-            }
+            *host = ascii_host_or_written(std::mem::take(host));
         }
     }
 
@@ -427,12 +423,7 @@ fn parse_url_like(link: &str) -> Result<Parsed> {
         .ok_or_else(|| Error::MalformedLink("missing host".into()))?
         .trim_start_matches('[')
         .trim_end_matches(']');
-    // The url crate percent-encodes the hosts of schemes it does not know.
-    let host = if host.contains('%') {
-        parse_host(host)?
-    } else {
-        host.to_owned()
-    };
+    let host = ascii_host(host.to_owned())?;
     let port = url
         .port()
         .filter(|port| *port != 0)
@@ -560,30 +551,25 @@ fn decode_credential(s: &str) -> Result<String> {
         .map_err(|_| Error::MalformedLink("credentials are not text".into()))
 }
 
-fn parse_host(host: &str) -> Result<String> {
-    url::Host::parse(host)
+/// The form sent in DNS queries and TLS: an internationalized name in
+/// Punycode, an ASCII one as written. The url crate percent-encodes the
+/// hosts of schemes it does not know.
+fn ascii_host(host: String) -> Result<String> {
+    if host.is_ascii() && !host.contains('%') {
+        return Ok(host);
+    }
+    url::Host::parse(&host)
         .map(|h| h.to_string())
         .map_err(|e| Error::MalformedLink(format!("invalid host name: {e}")))
 }
 
-/// The form sent in DNS queries and TLS: an internationalized name in
-/// Punycode, an ASCII one as written.
-fn ascii_host(host: String) -> Result<String> {
-    if host.is_ascii() {
-        Ok(host)
-    } else {
-        parse_host(&host)
-    }
-}
-
-/// [`ascii_host`] for a name that is only sent, never looked up: one that
-/// cannot be converted stays as written.
-fn sent_host(host: String) -> String {
+/// [`ascii_host`], but a name that cannot be converted stays as written.
+fn ascii_host_or_written(host: String) -> String {
     ascii_host(host.clone()).unwrap_or(host)
 }
 
-/// [`sent_host`] for a comma-separated list of hosts with optional ports.
-fn sent_authorities(list: String) -> String {
+/// [`ascii_host_or_written`] for a comma-separated list of hosts with optional ports.
+fn ascii_authorities(list: String) -> String {
     if list.is_ascii() {
         return list;
     }
@@ -591,9 +577,9 @@ fn sent_authorities(list: String) -> String {
         .into_iter()
         .map(|item| match item.rsplit_once(':') {
             Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-                format!("{}:{port}", sent_host(host.to_owned()))
+                format!("{}:{port}", ascii_host_or_written(host.to_owned()))
             }
-            _ => sent_host(item),
+            _ => ascii_host_or_written(item),
         })
         .collect();
     converted.join(",")
@@ -625,7 +611,7 @@ fn transport_from_query(q: &HashMap<String, String>) -> Result<Transport> {
         "grpc" | "gun" => Transport::Grpc {
             service_name: opt(q, "serviceName"),
             mode: opt(q, "mode"),
-            authority: opt(q, "authority").map(sent_authorities),
+            authority: opt(q, "authority").map(ascii_authorities),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: opt(q, "path"),
@@ -659,7 +645,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
     Ok(match kind.to_ascii_lowercase().as_str() {
         "none" | "" => Security::None,
         "tls" | "xtls" => Security::Tls {
-            sni: opt(q, "sni").map(sent_host),
+            sni: opt(q, "sni").map(ascii_host_or_written),
             alpn: opt(q, "alpn").map(|a| split_list(&a)).unwrap_or_default(),
             fingerprint: opt(q, "fp"),
             allow_insecure: is_truthy(
@@ -671,7 +657,7 @@ fn security_from_query(q: &HashMap<String, String>, default_tls: bool) -> Result
             verify_peer_cert_by_name: opt(q, "vcn"),
         },
         "reality" => Security::Reality {
-            sni: opt(q, "sni").map(sent_host),
+            sni: opt(q, "sni").map(ascii_host_or_written),
             fingerprint: opt(q, "fp"),
             public_key: opt(q, "pbk")
                 .ok_or_else(|| Error::MalformedLink("reality link without `pbk`".into()))?,
@@ -988,7 +974,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
             mode: header_type,
             authority: non_empty(&j.authority)
                 .or_else(|| non_empty(&j.host))
-                .map(sent_authorities),
+                .map(ascii_authorities),
         },
         "xhttp" | "splithttp" => Transport::Xhttp {
             path: non_empty(&j.path),
@@ -1009,7 +995,7 @@ fn parse_vmess(link: &str) -> Result<Server> {
     };
     let security = match j.tls.trim().to_ascii_lowercase().as_str() {
         "tls" | "xtls" => Security::Tls {
-            sni: non_empty(&j.sni).map(sent_host),
+            sni: non_empty(&j.sni).map(ascii_host_or_written),
             alpn: split_list(&j.alpn),
             fingerprint: non_empty(&j.fp),
             allow_insecure: is_truthy(Some(&j.allow_insecure)),
@@ -2272,5 +2258,17 @@ mod tests {
         assert!(matches!(&s.transport, Transport::Grpc { authority, .. }
             if authority.as_deref() == Some("é/é")));
         assert!(parse_link(&format!("vless://{UUID}@é%2Fé:80")).is_err());
+    }
+
+    #[test]
+    fn encoded_hosts_settle_when_parsed() {
+        let mut s = vmess(&format!(
+            r#"{{"add":"m%C3%BCnchen.example","port":443,"id":"{UUID}","tls":"tls","sni":"b%C3%BCcher.example"}}"#
+        ))
+        .unwrap();
+        assert_eq!(s.address, "xn--mnchen-3ya.example");
+        let parsed = s.clone();
+        s.repair_hosts();
+        assert_eq!(s, parsed);
     }
 }
