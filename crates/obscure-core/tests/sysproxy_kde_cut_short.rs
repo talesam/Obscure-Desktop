@@ -44,4 +44,15 @@ async fn kde_cut_anywhere_goes_back() {
             assert!(!sp.is_dirty());
         }
     }
+
+    // One refused key keeps none of the others from going back.
+    sp.apply(2080).await.unwrap();
+    env.lock_kwrite("httpProxy");
+    assert!(sp.restore().await.is_err());
+    let left = std::fs::read_to_string(&rc).unwrap();
+    let ours = OLD.replace("old.corp 3128", "127.0.0.1 2080");
+    assert_eq!(sorted(&left), sorted(&ours));
+    env.lock_kwrite("");
+    sp.restore().await.unwrap();
+    assert_eq!(sorted(&std::fs::read_to_string(&rc).unwrap()), sorted(OLD));
 }

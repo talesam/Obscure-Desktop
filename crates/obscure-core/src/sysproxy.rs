@@ -525,10 +525,10 @@ fn gnome_restore(g: &GnomeSettings, b: &GnomeBackup, port: Option<u16>) -> Resul
     if now.mode != target.mode {
         gnome_set_mode(g, &target.mode)?;
     }
+    // One locked key keeps none of the others from going back.
     for (settings, key, value) in gnome_values(g, &target) {
         if let Err(e) = settings.set_value(key, &value) {
             tracing::warn!("gsettings: cannot give {key} back: {e}");
-            break;
         }
     }
     gio::Settings::sync();
@@ -641,6 +641,7 @@ async fn kde_restore(b: &KdeBackup, now: KdeBackup, port: Option<u16>) -> Result
         )
         .await?;
     }
+    let mut written = Ok(());
     for (key, now, target) in [
         ("httpProxy", now.http_proxy, target.http_proxy),
         ("httpsProxy", now.https_proxy, target.https_proxy),
@@ -648,10 +649,10 @@ async fn kde_restore(b: &KdeBackup, now: KdeBackup, port: Option<u16>) -> Result
         ("NoProxyFor", now.no_proxy_for, target.no_proxy_for),
     ] {
         if now != target {
-            kwrite(key, target.as_deref()).await?;
+            written = written.and(kwrite(key, target.as_deref()).await);
         }
     }
-    kde_notify().await
+    written.and(kde_notify().await)
 }
 
 /// Tells running KDE apps to re-read `kioslaverc`.
@@ -999,6 +1000,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn locked_key_stops_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = GnomeBackup::applied(2080);
+        let old = old_gnome();
+        let file = dir.path().join("keyfile");
+        let open = |locks: &str| {
+            std::fs::write(dir.path().join("defaults"), "").unwrap();
+            std::fs::write(dir.path().join("locks"), locks).unwrap();
+            // Loads the type, whose own constructor takes no folder of locks.
+            gio::functions::keyfile_settings_backend_new("/dev/null", "/", None);
+            let backend = glib::Object::builder_with_type(
+                glib::Type::from_name("GKeyfileSettingsBackend").expect("loaded"),
+            )
+            .property("filename", file.to_str().expect("UTF-8"))
+            .property("root-path", "/")
+            .property("defaults-dir", dir.path().to_str().expect("UTF-8"))
+            .build();
+            gnome_on(backend.downcast_ref().expect("a backend"))
+        };
+        let Some(g) = open("") else {
+            eprintln!("org.gnome.system.proxy schema not installed; skipping");
+            return;
+        };
+        gnome_write(&g, 2080).unwrap();
+        assert_eq!(gnome_read(&g), ours);
+
+        let g = open("/system/proxy/http/host\n").expect("schema");
+        gnome_restore(&g, &old, Some(2080)).unwrap();
+        // A lock also hides what the user's file holds.
+        let locked = g.http.string("host").to_string();
+        assert_ne!(locked, old.http.0);
+        let expected = GnomeBackup {
+            http: (locked, old.http.1),
+            ..old
+        };
+        assert_eq!(gnome_read(&g), expected);
     }
 
     fn corrupt_files(dir: &Path) -> Vec<String> {
