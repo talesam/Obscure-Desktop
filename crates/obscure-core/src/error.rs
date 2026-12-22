@@ -35,6 +35,8 @@ pub enum Error {
     ConfigRejected(String),
     #[error("Xray exited unexpectedly ({status}):\n{output}")]
     CoreExited { status: String, output: String },
+    #[error("port {0} is already in use by another program")]
+    PortInUse(u16),
     #[error("Xray did not start listening on {0} in time")]
     StartTimeout(String),
     #[error("system proxy error: {0}")]

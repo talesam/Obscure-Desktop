@@ -182,11 +182,19 @@ impl Supervisor {
     ///
     /// # Errors
     ///
-    /// As [`Supervisor::test_config`]; [`Error::CoreExited`] when the process ends
+    /// As [`Supervisor::test_config`]; [`Error::PortInUse`] when another program
+    /// listens on `local_port`; [`Error::CoreExited`] when the process ends
     /// early and [`Error::StartTimeout`] when it never listens.
     pub async fn start(&self, config: &Path, local_port: u16) -> Result<RunningCore> {
         self.test_config(config).await?;
         self.stop_orphan().await;
+        // Other bind failures (a port below 1024) are for the core to judge:
+        // its capabilities may allow what this process cannot do.
+        if let Err(e) = tokio::net::TcpListener::bind(("127.0.0.1", local_port)).await
+            && e.kind() == std::io::ErrorKind::AddrInUse
+        {
+            return Err(Error::PortInUse(local_port));
+        }
 
         let mut child = self
             .command()
@@ -235,9 +243,8 @@ impl Supervisor {
                 });
             }
             if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                // Something answered; make sure it is our child and not
-                // another process holding the port (ours would then die
-                // with "address already in use").
+                // Another program may have taken the port since the check
+                // above; ours then dies with "address already in use".
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if core
                     .child
@@ -378,17 +385,19 @@ mod tests {
         // python, so we exercise readiness detection and SIGTERM handling.
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("xray");
+        let port = free_port();
         make_script(
             &fake,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 if [ "$1" = "--probe" ]; then exit 0; fi
 if [ "$2" = "-test" ]; then exit 0; fi
 echo "fake xray started"
 exec python3 -c 'import socket,time,signal
 signal.signal(signal.SIGTERM, lambda *a: exit(0))
-s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR,1); s.bind(("127.0.0.1", 28765)); s.listen(1)
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR,1); s.bind(("127.0.0.1", PORT)); s.listen(1)
 while True: time.sleep(1)'
-"#,
+"#
+            .replace("PORT", &port.to_string()),
         );
         let s = Supervisor::new(fake, dir.path().to_path_buf());
         let cfg = dir.path().join("c.json");
@@ -398,7 +407,7 @@ while True: time.sleep(1)'
             std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let mut core = s.start(&cfg, 28765).await.unwrap();
+        let mut core = s.start(&cfg, port).await.unwrap();
         assert!(core.pid().is_some());
         assert!(core.check_exit().is_none());
         let first = tokio::time::timeout(Duration::from_secs(2), core.events.recv())
@@ -509,20 +518,82 @@ while True: time.sleep(1)' "$3"
     }
 
     #[tokio::test]
-    async fn port_held_by_someone_else_is_not_reported_ready() {
+    async fn busy_port_refused_before_spawning() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("xray");
-        make_script(&fake, LISTENING_CORE);
+        let started = dir.path().join("started");
+        make_script(
+            &fake,
+            &format!(
+                "#!/bin/sh\n[ \"$1 $2\" = 'run -c' ] || exit 0\ntouch '{}'\nsleep 30\n",
+                started.display()
+            ),
+        );
         let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = squatter.local_addr().unwrap().port();
         let cfg = dir.path().join("c.json");
         std::fs::write(&cfg, port.to_string()).unwrap();
         let s = Supervisor::new(fake, dir.path().to_path_buf());
         let err = s.start(&cfg, port).await.unwrap_err();
-        assert!(
-            matches!(err, Error::CoreExited { ref output, .. } if output.contains("listen failed")),
-            "{err:?}"
+        assert!(matches!(err, Error::PortInUse(p) if p == port), "{err:?}");
+        assert!(!started.exists(), "the core must not be spawned");
+    }
+
+    #[tokio::test]
+    async fn time_wait_port_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("xray");
+        make_script(&fake, LISTENING_CORE);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // The side that closes first keeps the port in TIME_WAIT.
+        drop(listener.accept().unwrap());
+        drop(client);
+        drop(listener);
+        let cfg = dir.path().join("c.json");
+        std::fs::write(&cfg, port.to_string()).unwrap();
+        let s = Supervisor::new(fake, dir.path().to_path_buf());
+        s.start(&cfg, port).await.unwrap().stop().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_config_never_spawned() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("xray");
+        let started = dir.path().join("started");
+        make_script(
+            &fake,
+            &format!(
+                "#!/bin/sh\n[ \"$2\" = -test ] && exit 23\n[ \"$1\" = run ] && touch '{}'\n",
+                started.display()
+            ),
         );
+        let s = Supervisor::new(fake, dir.path().to_path_buf());
+        let err = s
+            .start(Path::new("/dev/null"), free_port())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::ConfigRejected(_)), "{err:?}");
+        assert!(!started.exists());
+    }
+
+    #[tokio::test]
+    async fn reused_pid_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid_file = dir.path().join("xray.pid");
+        std::fs::write(&pid_file, format!("{} {}", other.id(), dead_pid())).unwrap();
+        let s = Supervisor::new(dir.path().join("xray"), dir.path().to_path_buf())
+            .with_pid_file(pid_file.clone());
+        s.stop_orphan().await;
+        assert!(alive(other.id()), "another program's pid was signaled");
+        assert!(!pid_file.exists());
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

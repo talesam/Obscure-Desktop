@@ -34,8 +34,8 @@ async fn connect_and_fetch_through_proxy() {
         server.security.label()
     );
 
-    let port = 28080;
-    let api_port = 28081;
+    let port = obscure_core::latency::free_port().await.unwrap();
+    let api_port = obscure_core::latency::free_port().await.unwrap();
     let mut opts = ConfigOptions::new(&server);
     opts.local_port = port;
     opts.api_port = Some(api_port);

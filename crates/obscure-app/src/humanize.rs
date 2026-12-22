@@ -35,15 +35,11 @@ pub fn error_message(err: &Error) -> String {
                 hint
             )
         }
-        Error::CoreExited { output, .. } => {
-            if output.contains("address already in use") {
-                gettext(
-                    "The local port is already in use by another program. Change it in Preferences.",
-                )
-            } else {
-                gettext("The connection engine stopped unexpectedly.")
-            }
+        Error::PortInUse(_) => port_in_use(),
+        Error::CoreExited { output, .. } if output.contains("address already in use") => {
+            port_in_use()
         }
+        Error::CoreExited { .. } => gettext("The connection engine stopped unexpectedly."),
         Error::StartTimeout(m) if m.starts_with("tunnel") => gettext(
             "The tunnel came up but no traffic passes through it. Check the connection log.",
         ),
@@ -66,4 +62,8 @@ pub fn error_message(err: &Error) -> String {
         Error::TunDismissed => gettext("Tunnel mode needs your permission to route all traffic."),
         Error::InvalidOverride(_) => gettext("The custom configuration is not valid JSON."),
     }
+}
+
+fn port_in_use() -> String {
+    gettext("The local port is already in use by another program. Change it in Preferences.")
 }
