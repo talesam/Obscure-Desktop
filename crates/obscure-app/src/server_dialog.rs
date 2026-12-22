@@ -8,6 +8,7 @@ use obscure_core::links::{Server, to_link};
 
 use crate::connection::ConnectionManager;
 use crate::humanize::security_label;
+use crate::window::plain_toast;
 
 mod imp {
     use super::*;
@@ -16,7 +17,11 @@ mod imp {
     #[template(resource = "/io/github/talesam/Obscure/ui/server-dialog.ui")]
     pub struct ServerDialog {
         #[template_child]
+        pub toast_overlay: TemplateChild<adw::ToastOverlay>,
+        #[template_child]
         pub qr_picture: TemplateChild<gtk::Picture>,
+        #[template_child]
+        pub no_qr_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub chips: TemplateChild<adw::WrapBox>,
         #[template_child]
@@ -49,8 +54,10 @@ mod imp {
         #[template_callback]
         fn on_name_applied(&self, row: &adw::EntryRow) {
             let Some(m) = self.manager.get() else { return };
-            if m.rename_server(&self.id.borrow(), &row.text()) {
-                self.obj().set_title(&row.text());
+            m.rename_server(&self.id.borrow(), &row.text());
+            // The stored name: cleaned, or the previous one after a blank.
+            if let Some(entry) = m.server_entry(&self.id.borrow()) {
+                self.obj().show_server(entry.server);
             }
         }
 
@@ -58,8 +65,8 @@ mod imp {
         fn on_copy_link_clicked(&self, _b: &gtk::Button) {
             if let Some(server) = self.server.borrow().as_ref() {
                 self.obj().clipboard().set_text(&to_link(server));
-                self.obj()
-                    .emit_by_name::<()>("toast", &[&gettext("Link copied.")]);
+                self.toast_overlay
+                    .add_toast(plain_toast(&gettext("Link copied.")));
             }
         }
 
@@ -78,9 +85,6 @@ mod imp {
             SIGNALS.get_or_init(|| {
                 vec![
                     glib::subclass::Signal::builder("remove-requested")
-                        .param_types([String::static_type()])
-                        .build(),
-                    glib::subclass::Signal::builder("toast")
                         .param_types([String::static_type()])
                         .build(),
                 ]
@@ -106,8 +110,6 @@ impl ServerDialog {
         *imp.id.borrow_mut() = id.to_owned();
         let server = entry.server;
 
-        dialog.set_title(&server.name);
-        imp.name_row.set_text(&server.name);
         imp.address_row
             .set_subtitle(&format!("{}:{}", server.address, server.port));
 
@@ -123,15 +125,27 @@ impl ServerDialog {
             imp.chips.append(&chip);
         }
 
-        match qr_texture(&to_link(&server)) {
-            Ok(texture) => imp.qr_picture.set_paintable(Some(&texture)),
-            Err(e) => {
-                tracing::warn!("cannot render QR: {e}");
-                imp.qr_picture.set_visible(false);
-            }
-        }
-        *imp.server.borrow_mut() = Some(server);
+        dialog.show_server(server);
         Some(dialog)
+    }
+
+    /// Shows what a rename changes: the name and the link that carries it.
+    fn show_server(&self, server: Server) {
+        let imp = self.imp();
+        self.set_title(&server.name);
+        if imp.name_row.text() != server.name {
+            // The row offers to apply whatever changes its text.
+            imp.name_row.set_show_apply_button(false);
+            imp.name_row.set_text(&server.name);
+            imp.name_row.set_show_apply_button(true);
+        }
+        let texture = qr_texture(&to_link(&server))
+            .inspect_err(|e| tracing::warn!("cannot render QR: {e}"))
+            .ok();
+        imp.qr_picture.set_visible(texture.is_some());
+        imp.no_qr_label.set_visible(texture.is_none());
+        imp.qr_picture.set_paintable(texture.as_ref());
+        imp.server.replace(Some(server));
     }
 }
 

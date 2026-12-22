@@ -326,15 +326,6 @@ impl ObscureWindow {
                 }
             ),
         );
-        dialog.connect_closure(
-            "toast",
-            false,
-            glib::closure_local!(
-                #[weak(rename_to = win)]
-                self,
-                move |_d: ServerDialog, text: String| win.toast(&text)
-            ),
-        );
         dialog.present(Some(self));
     }
 
@@ -904,7 +895,7 @@ fn no_answer_message() -> String {
     gettext("The server did not respond to the latency test.")
 }
 
-fn plain_toast(text: &str) -> adw::Toast {
+pub fn plain_toast(text: &str) -> adw::Toast {
     adw::Toast::builder().title(text).use_markup(false).build()
 }
 

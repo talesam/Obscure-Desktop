@@ -9,84 +9,97 @@ template $ObscureServerDialog: Adw.Dialog {
     [top]
     Adw.HeaderBar {}
 
-    content: ScrolledWindow {
-      propagate-natural-height: true;
-      hscrollbar-policy: never;
-
-      Box {
-        orientation: vertical;
-        spacing: 18;
-        margin-top: 6;
-        margin-bottom: 18;
-        margin-start: 18;
-        margin-end: 18;
-
-        Picture qr_picture {
-          halign: center;
-          width-request: 200;
-          height-request: 200;
-          can-shrink: true;
-          content-fit: contain;
-
-          styles [
-            "obscure-qr",
-          ]
-        }
-
-        Adw.WrapBox chips {
-          halign: center;
-          child-spacing: 6;
-          line-spacing: 6;
-        }
-
-        Adw.PreferencesGroup {
-          Adw.EntryRow name_row {
-            title: _("Name");
-            show-apply-button: true;
-            apply => $on_name_applied() swapped;
-          }
-
-          Adw.ActionRow address_row {
-            title: _("Address");
-            subtitle-selectable: true;
-            use-markup: false;
-
-            styles [
-              "property",
-            ]
-          }
-        }
+    content: Adw.ToastOverlay toast_overlay {
+      ScrolledWindow {
+        propagate-natural-height: true;
+        hscrollbar-policy: never;
 
         Box {
-          orientation: horizontal;
-          spacing: 12;
-          halign: center;
+          orientation: vertical;
+          spacing: 18;
+          margin-top: 6;
+          margin-bottom: 18;
+          margin-start: 18;
+          margin-end: 18;
 
-          Button {
-            clicked => $on_copy_link_clicked() swapped;
-
-            Adw.ButtonContent {
-              icon-name: "edit-copy-symbolic";
-              label: _("Copy Link");
-            }
+          Picture qr_picture {
+            halign: center;
+            width-request: 200;
+            height-request: 200;
+            can-shrink: true;
+            content-fit: contain;
 
             styles [
-              "pill",
+              "obscure-qr",
             ]
           }
 
-          Button {
-            clicked => $on_remove_clicked() swapped;
-
-            Adw.ButtonContent {
-              icon-name: "user-trash-symbolic";
-              label: _("Remove");
-            }
+          Label no_qr_label {
+            label: _("The link of this server is too long for a QR code. Copy it instead.");
+            visible: false;
+            wrap: true;
+            justify: center;
 
             styles [
-              "pill",
-              "destructive-action",
+              "dim-label",
             ]
+          }
+
+          Adw.WrapBox chips {
+            halign: center;
+            child-spacing: 6;
+            line-spacing: 6;
+          }
+
+          Adw.PreferencesGroup {
+            Adw.EntryRow name_row {
+              title: _("Name");
+              show-apply-button: true;
+              apply => $on_name_applied() swapped;
+            }
+
+            Adw.ActionRow address_row {
+              title: _("Address");
+              subtitle-selectable: true;
+              use-markup: false;
+
+              styles [
+                "property",
+              ]
+            }
+          }
+
+          Adw.WrapBox {
+            align: 0.5;
+            child-spacing: 12;
+            line-spacing: 12;
+
+            Button {
+              clicked => $on_copy_link_clicked() swapped;
+
+              Adw.ButtonContent {
+                icon-name: "edit-copy-symbolic";
+                label: _("Copy Link");
+              }
+
+              styles [
+                "pill",
+              ]
+            }
+
+            Button {
+              clicked => $on_remove_clicked() swapped;
+
+              Adw.ButtonContent {
+                icon-name: "user-trash-symbolic";
+                label: _("Remove");
+              }
+
+              styles [
+                "pill",
+                "destructive-action",
+              ]
+            }
           }
         }
       }
