@@ -154,7 +154,7 @@ pub enum Transport {
 }
 
 impl Transport {
-    const PLAIN_TCP: Self = Self::Tcp {
+    pub(crate) const PLAIN_TCP: Self = Self::Tcp {
         header_type: None,
         path: None,
         host: None,
@@ -271,6 +271,23 @@ impl Server {
             format!("[{}]", self.address)
         } else {
             self.address.clone()
+        }
+    }
+
+    /// Converts the address and SNI saved by the first version, which kept
+    /// internationalized names as they were or percent-encoded. A name that
+    /// cannot be converted stays.
+    pub(crate) fn repair_hosts(&mut self) {
+        let sni = match &mut self.security {
+            Security::Tls { sni, .. } | Security::Reality { sni, .. } => sni.as_mut(),
+            Security::None => None,
+        };
+        for host in [Some(&mut self.address), sni].into_iter().flatten() {
+            if (!host.is_ascii() || host.contains('%'))
+                && let Ok(ascii) = parse_host(host)
+            {
+                *host = ascii;
+            }
         }
     }
 

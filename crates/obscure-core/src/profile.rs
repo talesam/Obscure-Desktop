@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::links::{Server, clean_name, name_or_default};
+use crate::links::{Security, Server, Transport, clean_name, name_or_default};
 use crate::subscription::{Fetched, UserInfo};
 
 pub const CURRENT_VERSION: u32 = 1;
@@ -98,6 +98,15 @@ fn unnamed(server: &Server) -> Server {
     Server {
         name: String::new(),
         ..server.clone()
+    }
+}
+
+/// The address and credentials alone, without transport and security.
+fn account(server: &Server) -> Server {
+    Server {
+        transport: Transport::PLAIN_TCP,
+        security: Security::None,
+        ..unnamed(server)
     }
 }
 
@@ -353,14 +362,9 @@ impl Profiles {
         } else {
             self.version = CURRENT_VERSION;
         }
-        for Server {
-            name,
-            address,
-            port,
-            ..
-        } in self.servers.iter_mut().map(|e| &mut e.server)
-        {
-            *name = name_or_default(name, address, *port);
+        for server in self.servers.iter_mut().map(|e| &mut e.server) {
+            server.repair_hosts();
+            server.name = name_or_default(&server.name, &server.address, server.port);
         }
         for sub in &mut self.subscriptions {
             sub.name = clean_name(&sub.name).unwrap_or_else(|| default_subscription_name(&sub.url));
@@ -422,8 +426,9 @@ impl Profiles {
     }
 
     /// Applies a fresh fetch to an existing subscription: metadata is
-    /// refreshed and the server list replaced. A server that only changed its
-    /// name keeps its id, country and selection, and the user's name for it.
+    /// refreshed and the server list replaced. A server whose name or
+    /// settings changed keeps its id, country and selection, and the user's
+    /// name for it.
     pub fn update_subscription(&mut self, id: &str, fetched: &Fetched) -> bool {
         let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == id) else {
             return false;
@@ -573,7 +578,8 @@ fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// Finds the previous entry of each server in `fresh`: the identical one,
-/// else the next unused one that differs only by name.
+/// else the next unused one that differs only by name, else the only one
+/// left with its address and credentials.
 fn carry_over(previous: Vec<ServerEntry>, fresh: &[&Server]) -> Vec<Option<ServerEntry>> {
     let mut seen = HashSet::new();
     let mut previous: Vec<Option<ServerEntry>> = previous
@@ -602,6 +608,26 @@ fn carry_over(previous: Vec<ServerEntry>, fresh: &[&Server]) -> Vec<Option<Serve
             *slot = renamed
                 .get_mut(&unnamed(server))
                 .and_then(VecDeque::pop_front);
+        }
+    }
+
+    // Servers behind one CDN address share their account, so it identifies
+    // one only when nothing else on either side has it.
+    let mut changed: HashMap<Server, (Vec<usize>, Vec<ServerEntry>)> = HashMap::new();
+    for entry in renamed.into_values().flatten() {
+        let (_, entries) = changed.entry(account(&entry.server)).or_default();
+        entries.push(entry);
+    }
+    for (i, server) in fresh.iter().enumerate() {
+        if carried[i].is_none() {
+            changed.entry(account(server)).or_default().0.push(i);
+        }
+    }
+    for (slots, mut entries) in changed.into_values() {
+        if let [slot] = slots[..]
+            && entries.len() == 1
+        {
+            carried[slot] = entries.pop();
         }
     }
     carried
@@ -1064,5 +1090,94 @@ mod tests {
         Profiles::load_or_recover(&path);
         assert_eq!(files_in(dir.path()).len(), 2);
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
+    }
+
+    /// `profiles-v1.json` was written by the first version from these links,
+    /// without the settings its parser did not read.
+    #[test]
+    fn first_version_keeps_identity() {
+        use base64::Engine;
+        let uuid = "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c";
+        let vmess = base64::engine::general_purpose::STANDARD.encode(format!(
+            r#"{{"v":"2","ps":"VMess gRPC","add":"vg.example","port":"443","id":"{uuid}","aid":"0","net":"grpc","type":"gun","host":"cdn.example","path":"svc","tls":"tls"}}"#
+        ));
+        let links = format!(
+            "vless://{uuid}@g.example:443?type=grpc&serviceName=svc&authority=cdn.example&security=tls#gRPC\n\
+             vmess://{vmess}\n\
+             vless://{uuid}@t.example:80?type=tcp&headerType=http&host=cdn.example&path=%2Fp#TCP\n\
+             vless://{uuid}@münchen.example:443?security=tls&sni=b%C3%BCcher.example#IDN"
+        );
+        let (servers, failed) = crate::links::parse_many(&links);
+        assert!(failed.is_empty(), "{failed:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        std::fs::write(&path, include_str!("../tests/data/profiles-v1.json")).unwrap();
+        let (mut p, problem) = Profiles::load_or_recover(&path);
+        assert_eq!(problem, None);
+        let before = ids(&p);
+        let repaired = p.servers[3].server.clone();
+        p.selected = Some(before[1].clone());
+        assert!(p.rename(&before[2], "Mine"));
+        let sub = p.subscriptions[0].id.clone();
+        let refresh = Fetched {
+            servers: servers.clone(),
+            ..fetched(&[])
+        };
+        p.update_subscription(&sub, &refresh);
+        assert_eq!(ids(&p), before);
+        assert_eq!(p.selected.as_ref(), Some(&before[1]));
+        assert_eq!(p.servers[1].server, servers[1]);
+        assert_eq!(p.servers[2].server.name, "Mine");
+        assert_eq!(p.servers[2].server.transport, servers[2].transport);
+        assert_eq!(repaired, servers[3], "repaired on load");
+    }
+
+    #[test]
+    fn changed_settings_keep_identity() {
+        let refresh = |queries: &[&str]| Fetched {
+            servers: queries
+                .iter()
+                .map(|query| {
+                    parse_link(&format!(
+                        "vless://2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c@cdn.example:443?{query}"
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+            ..fetched(&[])
+        };
+        let mut p = Profiles::default();
+        let sub = p.add_subscription(
+            "https://x.example/sub",
+            &refresh(&["type=ws&path=/a#A", "type=ws&path=/b#B"]),
+        );
+        let before = ids(&p);
+        p.rename(&before[0], "Mine");
+        p.update_subscription(&sub, &refresh(&["type=ws&path=/a2#A", "type=ws&path=/b#B"]));
+        assert_eq!(ids(&p), before);
+        assert_eq!(p.servers[0].server.name, "Mine");
+        // With two candidates on either side, none is taken for another.
+        for ambiguous in [
+            &["type=ws&path=/a3#A", "type=ws&path=/b3#B"][..],
+            &["type=ws&path=/a4#A"],
+            &["type=ws&path=/a5#A", "type=ws&path=/b5#B"],
+        ] {
+            let before = ids(&p);
+            p.update_subscription(&sub, &refresh(ambiguous));
+            assert!(ids(&p).iter().all(|id| !before.contains(id)));
+            assert!(p.servers.iter().all(|e| e.server.name != "Mine"));
+        }
+    }
+
+    #[test]
+    fn unrepairable_address_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut p = Profiles::default();
+        p.add_servers([sample(1)]);
+        p.servers[0].server.address = "fe80::1%25eth0".into();
+        p.save(&path).unwrap();
+        assert_eq!(Profiles::load_or_recover(&path), (p, None));
     }
 }

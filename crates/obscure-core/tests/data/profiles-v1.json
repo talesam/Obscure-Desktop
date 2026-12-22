@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "a7fef690-555c-41a2-bb63-abba9190b92b",
+      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
+      "name": "gRPC",
+      "protocol": "vless",
+      "address": "g.example",
+      "port": 443,
+      "auth": {
+        "kind": "vless",
+        "uuid": "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c"
+      },
+      "transport": {
+        "kind": "grpc",
+        "service_name": "svc"
+      },
+      "security": {
+        "kind": "tls",
+        "allow_insecure": false
+      }
+    },
+    {
+      "id": "b066064e-8621-4dd4-ae7f-e9836272345a",
+      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
+      "name": "VMess gRPC",
+      "protocol": "vmess",
+      "address": "vg.example",
+      "port": 443,
+      "auth": {
+        "kind": "vmess",
+        "uuid": "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c",
+        "alter_id": 0,
+        "security": "auto"
+      },
+      "transport": {
+        "kind": "grpc",
+        "service_name": "svc",
+        "mode": "gun"
+      },
+      "security": {
+        "kind": "tls",
+        "allow_insecure": false
+      }
+    },
+    {
+      "id": "e06617f6-6b07-4652-85a0-4ff0f829d9c9",
+      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
+      "name": "TCP",
+      "protocol": "vless",
+      "address": "t.example",
+      "port": 80,
+      "auth": {
+        "kind": "vless",
+        "uuid": "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c"
+      },
+      "transport": {
+        "kind": "tcp",
+        "header_type": "http"
+      },
+      "security": {
+        "kind": "none"
+      }
+    },
+    {
+      "id": "b8ae7ba3-5fca-4645-bc03-c450965e609f",
+      "group": "94c36890-afaa-4b82-a4e0-01eb6b738504",
+      "name": "IDN",
+      "protocol": "vless",
+      "address": "m%C3%BCnchen.example",
+      "port": 443,
+      "auth": {
+        "kind": "vless",
+        "uuid": "2b1e4a3c-6f7d-4e8a-9b0c-1d2e3f4a5b6c"
+      },
+      "transport": {
+        "kind": "tcp"
+      },
+      "security": {
+        "kind": "tls",
+        "sni": "bücher.example",
+        "allow_insecure": false
+      }
+    }
+  ],
+  "subscriptions": [
+    {
+      "id": "94c36890-afaa-4b82-a4e0-01eb6b738504",
+      "url": "https://x.example/sub",
+      "name": "x.example",
+      "last_update": 1797963489,
+      "update_interval": 86400
+    }
+  ],
+  "selected": "a7fef690-555c-41a2-bb63-abba9190b92b",
+  "auto_select": false,
+  "apply_mode": "system_proxy",
+  "route_preset": "smart",
+  "local_port": 2080,
+  "listed_domains": [],
+  "dns": "https://1.1.1.1/dns-query",
+  "prerelease": false,
+  "custom_rules": []
+}
