@@ -74,6 +74,17 @@ struct SessionParams {
     config_override: Option<String>,
 }
 
+/// What the user last asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Wish {
+    #[default]
+    Disconnected,
+    Connected,
+    /// Connected with the current choices, once the running session, which has
+    /// older ones, has ended.
+    Reconnected,
+}
+
 /// Commands from the UI to the actor.
 #[derive(Debug)]
 pub enum Cmd {
@@ -135,6 +146,7 @@ mod imp {
         pub log: RefCell<VecDeque<String>>,
         pub access: RefCell<VecDeque<AccessEvent>>,
         pub cmd_tx: RefCell<Option<tokio::sync::mpsc::Sender<Cmd>>>,
+        pub wish: Cell<super::Wish>,
         pub last_error: RefCell<Option<String>>,
         /// Incremented per connection attempt; events from an older session
         /// are ignored so a slow shutdown cannot clobber the new one.
@@ -169,6 +181,7 @@ mod imp {
                 log: RefCell::new(VecDeque::new()),
                 access: RefCell::new(VecDeque::new()),
                 cmd_tx: RefCell::new(None),
+                wish: Cell::new(super::Wish::default()),
                 last_error: RefCell::new(None),
                 session: Cell::new(0),
                 latency_test: RefCell::new(None),
@@ -361,9 +374,7 @@ impl ConnectionManager {
         if changed {
             self.save_profiles();
             self.set_route_preset(preset_to_str(preset));
-            if self.session_active() {
-                self.reconnect();
-            }
+            self.reconnect();
         }
     }
 
@@ -390,9 +401,7 @@ impl ConnectionManager {
         };
         if changed {
             self.save_profiles();
-            if self.session_active() {
-                self.reconnect();
-            }
+            self.reconnect();
         }
     }
 
@@ -405,9 +414,7 @@ impl ConnectionManager {
         };
         if changed {
             self.save_profiles();
-            if self.session_active() {
-                self.reconnect();
-            }
+            self.reconnect();
         }
     }
 
@@ -428,9 +435,7 @@ impl ConnectionManager {
         if changed {
             self.save_profiles();
             self.set_local_port(u32::from(local_port));
-            if self.session_active() {
-                self.reconnect();
-            }
+            self.reconnect();
         }
     }
 
@@ -503,15 +508,14 @@ impl ConnectionManager {
                 let result = match task.await {
                     Ok(Ok(fetched)) => {
                         let count = fetched.servers.len();
-                        let was_selected = this.imp().profiles.borrow().selected.clone();
+                        let used = this.selected_server();
                         this.imp()
                             .profiles
                             .borrow_mut()
                             .update_subscription(&id, &fetched);
                         this.save_profiles();
                         this.sync_from_profiles();
-                        if this.connected() && this.imp().profiles.borrow().selected != was_selected
-                        {
+                        if this.selected_server() != used {
                             this.reconnect();
                         }
                         Ok(count)
@@ -523,6 +527,16 @@ impl ConnectionManager {
                 done(result);
             }
         ));
+    }
+
+    /// The selected server, whatever its name.
+    fn selected_server(&self) -> Option<Server> {
+        let profiles = self.imp().profiles.borrow();
+        let entry = profiles.selected_entry()?;
+        Some(Server {
+            name: String::new(),
+            ..entry.server.clone()
+        })
     }
 
     fn set_subscription_updating(&self, id: &str, updating: bool) {
@@ -541,7 +555,7 @@ impl ConnectionManager {
         if self.imp().profiles.borrow_mut().remove_subscription(id) {
             self.save_profiles();
             self.sync_from_profiles();
-            if self.connected() && self.imp().profiles.borrow().selected != selected_before {
+            if self.session_active() && self.imp().profiles.borrow().selected != selected_before {
                 self.disconnect();
             }
         }
@@ -737,14 +751,20 @@ impl ConnectionManager {
         self.imp().profiles.borrow_mut().remove(id);
         self.save_profiles();
         self.sync_from_profiles();
-        if was_selected && self.connected() {
+        if was_selected && self.session_active() {
             self.disconnect();
         }
     }
 
     pub fn select_server(&self, id: &str) {
-        if self.select(id) && (self.connected() || self.busy()) {
-            // Switching server while connected: reconnect to the new one.
+        if !self.select(id) {
+            return;
+        }
+        if self.busy() && !self.session_active() {
+            // Chosen by hand while Automatic was still looking.
+            self.stop_latency_test();
+            self.connect_selected();
+        } else {
             self.reconnect();
         }
     }
@@ -776,9 +796,7 @@ impl ConnectionManager {
         if changed {
             self.save_profiles();
             self.set_apply_mode(mode_to_str(mode));
-            if self.session_active() {
-                self.reconnect();
-            }
+            self.reconnect();
         }
     }
 
@@ -865,39 +883,38 @@ impl ConnectionManager {
         }
     }
 
+    /// Starts the session over with the current choices. Without a session
+    /// there is nothing to do: the next one reads them when it starts.
     fn reconnect(&self) {
-        self.disconnect();
-        // The actor sends `Disconnected` when done; connect again after it.
-        glib::spawn_future_local(clone!(
-            #[weak(rename_to = this)]
-            self,
-            async move {
-                let mut tries = 0;
-                while (this.busy() || this.connected()) && tries < 300 {
-                    glib::timeout_future(Duration::from_millis(100)).await;
-                    tries += 1;
-                }
-                if this.busy() || this.connected() {
-                    tracing::warn!("previous session did not stop in time; not reconnecting");
-                    return;
-                }
-                // Same server: a settings change must not re-run the
-                // automatic "fastest server" pick and switch servers.
-                this.connect_selected();
-            }
-        ));
+        if self.imp().wish.get() != Wish::Disconnected && self.stop_session() {
+            self.imp().wish.set(Wish::Reconnected);
+        }
     }
 
     /// `true` while a session is running or starting (not during the
     /// fastest-server test, which reads the settings only when it ends).
     fn session_active(&self) -> bool {
-        self.connected() || self.imp().cmd_tx.borrow().is_some()
+        self.imp().cmd_tx.borrow().is_some()
+    }
+
+    /// Asks the session to end; `false` when there is none.
+    fn stop_session(&self) -> bool {
+        let Some(tx) = self.imp().cmd_tx.borrow().clone() else {
+            return false;
+        };
+        self.set_busy(true);
+        self.set_status_text(gettext("Disconnecting…"));
+        runtime().spawn(async move {
+            let _ = tx.send(Cmd::Stop).await;
+        });
+        true
     }
 
     pub fn connect(&self) {
         if self.busy() || self.connected() {
             return;
         }
+        self.imp().wish.set(Wish::Connected);
         if self.imp().profiles.borrow().auto_select
             && self.imp().profiles.borrow().servers.len() > 1
         {
@@ -925,10 +942,8 @@ impl ConnectionManager {
     }
 
     fn connect_selected(&self) {
-        if self.busy() || self.connected() {
-            return;
-        }
         let Some(entry) = self.imp().profiles.borrow().selected_entry().cloned() else {
+            self.imp().wish.set(Wish::Disconnected);
             self.set_status_text(gettext("Choose a server to connect"));
             return;
         };
@@ -945,6 +960,7 @@ impl ConnectionManager {
             )
         };
 
+        self.imp().wish.set(Wish::Connected);
         self.set_busy(true);
         *self.imp().last_error.borrow_mut() = None;
         self.set_status_text(gettext("Connecting…"));
@@ -987,31 +1003,24 @@ impl ConnectionManager {
                 // the state; if it panicked, don't leave the UI "connecting".
                 if this.imp().session.get() == session && (this.busy() || this.connected()) {
                     this.push_log("connection engine stopped unexpectedly".into());
-                    this.finish_disconnected();
-                    this.set_status_text(gettext("Disconnected"));
                     runtime().spawn(async {
                         let _ = SysProxy::new(paths::state_file()).restore().await;
                     });
+                    this.imp().wish.set(Wish::Disconnected);
+                    this.finish_session();
+                    this.set_status_text(gettext("Disconnected"));
                 }
             }
         ));
     }
 
     pub fn disconnect(&self) {
-        let tx = self.imp().cmd_tx.borrow().clone();
-        if tx.is_none() && self.busy() {
+        self.imp().wish.set(Wish::Disconnected);
+        if !self.stop_session() && self.busy() {
             // Still choosing the fastest server.
             self.stop_latency_test();
             self.set_busy(false);
             self.set_status_text(gettext("Disconnected"));
-            return;
-        }
-        if let Some(tx) = tx {
-            self.set_busy(true);
-            self.set_status_text(gettext("Disconnecting…"));
-            runtime().spawn(async move {
-                let _ = tx.send(Cmd::Stop).await;
-            });
         }
     }
 
@@ -1093,14 +1102,17 @@ impl ConnectionManager {
                 }
             }
             UiEvent::Disconnected => {
-                self.finish_disconnected();
                 self.set_status_text(gettext("Disconnected"));
+                self.finish_session();
             }
             UiEvent::Failed(err) => {
                 let msg = error_message(&err);
                 tracing::error!("connection failed: {err}");
                 self.push_log(format!("error: {err}"));
-                self.finish_disconnected();
+                if self.finish_session() {
+                    return;
+                }
+                self.imp().wish.set(Wish::Disconnected);
                 *self.imp().last_error.borrow_mut() = Some(msg.clone());
                 self.set_status_text(msg.clone());
                 self.emit_by_name::<()>("failed", &[]);
@@ -1112,12 +1124,20 @@ impl ConnectionManager {
         }
     }
 
-    fn finish_disconnected(&self) {
+    /// Settles the end of a session; `true` when the next one is starting.
+    fn finish_session(&self) -> bool {
         *self.imp().cmd_tx.borrow_mut() = None;
         self.set_traffic_text(String::new());
         self.set_progress_visible(false);
         self.set_busy(false);
         self.set_connected(false);
+        let again = self.imp().wish.get() == Wish::Reconnected;
+        if again {
+            // Same server: a settings change must not re-run the automatic
+            // "fastest server" pick and switch servers.
+            self.connect_selected();
+        }
+        again
     }
 }
 

@@ -127,6 +127,10 @@ impl Fixture {
     }
 }
 
+fn server_id(m: &ConnectionManager, index: usize) -> String {
+    m.profiles().servers[index].id.clone()
+}
+
 /// Turns the main loop until `met`.
 #[track_caller]
 fn until(seconds: u64, met: impl Fn() -> bool) -> impl Future<Output = ()> {
@@ -146,6 +150,53 @@ async fn pause(ms: u64) {
 
 fn idle(m: &ConnectionManager) -> bool {
     !m.busy() && !m.connected()
+}
+
+#[test]
+fn last_chosen_server_wins() {
+    in_own_home("last_chosen_server_wins", async |t| {
+        let m = t.manager(&[1001, 1002, 1003]);
+        m.connect();
+        until(10, || m.connected()).await;
+        m.select_server(&server_id(&m, 1));
+        m.select_server(&server_id(&m, 2));
+        until(10, || !m.busy() && m.connected()).await;
+        pause(500).await;
+        assert!(m.connected());
+        assert_eq!(t.starts(), [1001, 1003]);
+        m.shutdown();
+    });
+}
+
+#[test]
+fn disconnect_cancels_pending_reconnect() {
+    in_own_home("disconnect_cancels_pending_reconnect", async |t| {
+        let m = t.manager(&[1001, 1002, 1003]);
+        m.connect();
+        until(10, || m.connected()).await;
+        m.select_server(&server_id(&m, 1));
+        m.disconnect();
+        // Choosing a server says where to connect, not that it should.
+        m.select_server(&server_id(&m, 2));
+        until(10, || idle(&m)).await;
+        pause(1000).await;
+        assert!(idle(&m));
+        assert_eq!(m.status_text(), gettext("Disconnected"));
+        assert_eq!(t.starts(), [1001]);
+    });
+}
+
+#[test]
+fn removed_server_ends_connecting() {
+    in_own_home("removed_server_ends_connecting", async |t| {
+        let m = t.manager(&[1001, 1002]);
+        m.connect();
+        assert!(!m.connected());
+        m.remove_server(&server_id(&m, 0));
+        until(10, || idle(&m)).await;
+        pause(500).await;
+        assert!(idle(&m));
+    });
 }
 
 #[test]
