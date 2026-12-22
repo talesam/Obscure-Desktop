@@ -29,7 +29,7 @@ No protocol names on the main screen, no configuration files, no root.
 
 - **One button.** Connect / Disconnect is the whole main screen. Everything technical lives under *Advanced*.
 - **Works without root.** The default mode sets the desktop's system proxy (GNOME and KDE) and restores it when you disconnect, quit, or after a crash. A tunnel mode that routes *all* traffic is available and asks for your password once, through polkit.
-- **Brings its own engine.** Xray-core is downloaded on first connection from the official release, verified with SHA‑256, and kept up to date. Geo data is refreshed daily.
+- **Brings its own engine.** Xray-core is downloaded on first connection from the official release, verified with SHA‑256, and kept up to date: a new version is downloaded in the background and replaces the working one only after it accepts your configuration. Geo data is refreshed daily.
 - **Imports anything.** `vless://`, `vmess://`, `trojan://`, `ss://`, `wireguard://`, `socks://` links, subscription URLs, text files, QR codes from an image, from the clipboard or straight from the screen. Links clicked in a browser open in Obscure.
 - **Subscriptions as groups**, with traffic quota and expiry, refreshed automatically.
 - **Knows where you are going.** Country flag per server (offline lookup, no third-party service), latency test for all servers, and an *Automatic: fastest server* mode.

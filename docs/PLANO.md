@@ -148,7 +148,8 @@ Obscure-Desktop/
 - Segredos (senhas de assinatura com auth) → `oo7`.
 
 ### 3.3 Gerenciamento do Xray-core
-- Versionamento por data. **Decisão (2026-09-25): usar sempre a release mais nova, pré-releases incluídas.** O Xray publica seu fluxo normal como pré-release e raramente promove uma estável (a "latest" v26.3.27 tinha 6 meses e não fazia rotas do `tun` no Linux). Checagem de atualização 1×/dia ao conectar (`ensure_latest`), offline mantém o instalado. Sem toggle de canal.
+- Versionamento por data. **Decisão (2026-09-25): usar sempre a release mais nova, pré-releases incluídas.** O Xray publica seu fluxo normal como pré-release e raramente promove uma estável (a "latest" v26.3.27 tinha 6 meses e não fazia rotas do `tun` no Linux). Checagem 1×/dia (`prepare_upgrade`), nova tentativa 1 h após falha. Sem toggle de canal.
+- **Atualização sem risco (decisão de 2026-12-22):** conectar usa na hora o core instalado; a release nova é baixada em segundo plano para `core/next/` e a conexão seguinte a adota (`adopt_upgrade`, por rename) só se ela aceitar a configuração em uso (`run -test`). Recusada, é apagada e a versão fica em `core/refused` para não ser baixada de novo. Se o core instalado também recusa, a culpa é da configuração e a nova continua esperando. No túnel, "operation not permitted" não é recusa: o teste é refeito sem o inbound `tun`. O diretório do core e o binário são 0700.
 - Download de `https://api.github.com/repos/XTLS/Xray-core/releases/latest` → asset `Xray-linux-64.zip` (x86_64) / `Xray-linux-arm64-v8a.zip` (aarch64) + `.dgst`. Verificar SHA-256 antes de extrair.
 - Geo: `Loyalsoldier/v2ray-rules-dat` (`geoip.dat`, `geosite.dat`, releases diárias) via `releases/latest/download/…` + `.sha256sum`. Checagem 1×/dia.
 - Execução: `xray run -c <config>` com `XRAY_LOCATION_ASSET` apontando para o dir de dados. Validação prévia com `xray run -test`. Stdout/stderr lidos em stream para o painel de log.
@@ -179,7 +180,7 @@ Suporte de protocolos (fase 1): **VLESS** (raw/ws/grpc/xhttp/httpupgrade; tls/re
 - Referência: `sysproxy-rs` (Clash Verge Rev).
 
 ### 3.7 Modo TUN (Avançado, fase 4)
-- Usar o **inbound `tun` nativo do Xray**: `gateway`, `autoSystemRoutingTable: ["0.0.0.0/0","::/0"]`, `autoOutboundsInterface: "auto"`. Dispensa sing-box e tun2socks. **Atenção: endereço e rotas automáticos no Linux só existem a partir do v26.7.11** (`ensure_tun_capable` garante isso; versões antigas só criam a interface). Gateway em 198.18.0.1/30 (faixa de benchmark, RFC 2544) para não colidir com as bridges 172.x do Docker.
+- Usar o **inbound `tun` nativo do Xray**: `gateway`, `autoSystemRoutingTable: ["0.0.0.0/0","::/0"]`, `autoOutboundsInterface: "auto"`. Dispensa sing-box e tun2socks. **Atenção: endereço e rotas automáticos no Linux só existem a partir do v26.7.11** (`ensure_tun_capable` garante isso; versões antigas só criam a interface). O próprio Xray completa o handshake TCP das conexões do túnel, então "conectado" só vale quando um servidor TLS público devolve bytes (`tun::PROBES`). Gateway em 198.18.0.1/30 (faixa de benchmark, RFC 2544) para não colidir com as bridges 172.x do Docker.
 - Privilégio, em dois níveis:
   1. **Simples (primeiro):** botão "Conceder permissão" → `pkexec setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep <xray>` com arquivo `.policy` próprio. Reaplicado automaticamente após atualizar o core. Funciona em instalação nativa (Arch/AUR).
   2. **Robusto (depois):** `obscure-helper` como serviço D-Bus de sistema ativado por polkit, que abre `/dev/net/tun`, configura rotas e passa o fd via `XRAY_TUN_FD`. É o único caminho viável para Flatpak (via `flatpak-spawn --host` ou serviço pré-instalado) e AppImage (`nosuid`).
@@ -261,7 +262,7 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
 
 ### Fase 4 — TUN e Avançado (2 semanas) — **concluída em 2026-09-21** (túnel real pendente de teste manual)
 - [x] Seletor "Túnel" ativo. A permissão é pedida automaticamente ao conectar: `pkexec obscure-helper grant-tun <xray>` com `io.github.talesam.Obscure.policy` (ação `grant-tun`, `exec.path` fixo no helper). O helper valida o caminho (`…/obscure/core/xray`, arquivo regular, sem symlink) antes do `setcap`.
-- [x] Capabilities checadas com `getcap` a cada conexão em modo túnel (um update do core troca o binário e perde as caps → pede de novo). `nosuid` detectado via `/proc/self/mounts` com mensagem própria.
+- [x] Capabilities lidas direto do xattr `security.capability` a cada conexão em modo túnel (um update do core troca o binário e perde as caps → pede de novo). `nosuid` detectado via `/proc/self/mounts` com mensagem própria.
 - [x] Preferências → Avançado: regras de rota (domínio/IP-CIDR/geosite/geoip → servidor/direto/bloquear, avaliadas antes do preset), editor do JSON do motor com `xray run -test` (validar, usar como override, voltar ao automático), atalho global via portal GlobalShortcuts. Portas já estavam em Conexão.
 - [x] Protótipo do `obscure-helper --dbus`: serviço de sistema `io.github.talesam.Obscure.Helper` com `GrantTun(path)` autorizado por `CheckAuthorization` do polkit; arquivos `.service`, `system.d/*.conf` e unit systemd ficam em `data/`, **sem instalação pelo meson**: nenhum cliente os usa até o Flatpak (Fase 5). A ação do polkit usada pelo `pkexec` é instalada.
 
