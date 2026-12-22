@@ -405,9 +405,15 @@ impl Profiles {
         } else {
             self.version = CURRENT_VERSION;
         }
-        for server in self.servers.iter_mut().map(|e| &mut e.server) {
+        for entry in &mut self.servers {
+            let server = &mut entry.server;
             server.repair_hosts();
-            server.name = name_or_default(&server.name, &server.address, server.port);
+            for name in [Some(&mut server.name), entry.listed_name.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                *name = name_or_default(name, &server.address, server.port);
+            }
         }
         for sub in &mut self.subscriptions {
             sub.name = clean_name(&sub.name).unwrap_or_else(|| default_subscription_name(&sub.url));
@@ -947,11 +953,14 @@ mod tests {
         p.add_subscription("https://panel.example/sub", &fetched(&[1, 2]));
         p.servers[0].server.name = "x".repeat(2500);
         p.servers[1].server.name = "\n".into();
+        p.servers[1].listed_name = Some(format!("a\u{200b}{}", "b".repeat(2500)));
         p.subscriptions[0].name = format!("\u{7}{}", "y".repeat(2500));
         p.save(&path).unwrap();
         let p = load(&path);
         assert_eq!(p.servers[0].server.name, "x".repeat(MAX_NAME_CHARS));
         assert_eq!(p.servers[1].server.name, "h2.example:2");
+        let listed = format!("a{}", "b".repeat(MAX_NAME_CHARS - 1));
+        assert_eq!(p.servers[1].listed_name, Some(listed));
         assert_eq!(p.subscriptions[0].name, "y".repeat(MAX_NAME_CHARS));
 
         let mut p = p;
