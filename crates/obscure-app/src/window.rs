@@ -22,8 +22,6 @@ mod imp {
     #[template(resource = "/io/github/talesam/Obscure/ui/window.ui")]
     pub struct ObscureWindow {
         #[template_child]
-        pub toolbar_view: TemplateChild<adw::ToolbarView>,
-        #[template_child]
         pub failure_banner: TemplateChild<adw::Banner>,
         #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
@@ -285,26 +283,11 @@ impl ObscureWindow {
                 move |result| {
                     let Ok(file) = result else { return };
                     glib::spawn_future_local(async move {
-                        // A server list is small; refuse to load a huge file
-                        // into memory (and into the import dialog).
-                        let size = file
-                            .query_info_future(
-                                gio::FILE_ATTRIBUTE_STANDARD_SIZE,
-                                gio::FileQueryInfoFlags::NONE,
-                                glib::Priority::DEFAULT,
-                            )
-                            .await
-                            .map(|i| i.size())
-                            .unwrap_or(0);
-                        if size > MAX_IMPORT_FILE as i64 {
-                            win.show_failure(&file_too_large_message());
-                            return;
-                        }
-                        match file.load_contents_future().await {
-                            Ok((bytes, _)) => {
-                                let text = String::from_utf8_lossy(&bytes).into_owned();
-                                win.show_import_dialog(Some(&text));
+                        match read_up_to(&file, MAX_IMPORT_FILE).await {
+                            Ok(Some(bytes)) => {
+                                win.show_import_dialog(Some(&String::from_utf8_lossy(&bytes)));
                             }
+                            Ok(None) => win.show_failure(&file_too_large_message()),
                             Err(e) => {
                                 tracing::warn!("cannot read file: {e}");
                                 win.show_failure(&gettext("Could not read that file."));
@@ -894,9 +877,23 @@ fn plain_toast(text: &str) -> adw::Toast {
     adw::Toast::builder().title(text).use_markup(false).build()
 }
 
-/// Toast text after an import. Kept out of macros so xgettext sees it.
 /// Largest file accepted by "Import from file" (same cap as subscriptions).
 const MAX_IMPORT_FILE: usize = obscure_core::subscription::MAX_BODY_SIZE;
+
+/// The contents of `file`, or `None` past `limit` bytes. The size a file
+/// declares may be missing or wrong.
+async fn read_up_to(file: &gio::File, limit: usize) -> Result<Option<Vec<u8>>, glib::Error> {
+    let stream = file.read_future(glib::Priority::DEFAULT).await?;
+    let (mut bytes, read, error) = stream
+        .read_all_future(vec![0; limit + 1], glib::Priority::DEFAULT)
+        .await
+        .map_err(|(_, e)| e)?;
+    if let Some(error) = error {
+        return Err(error);
+    }
+    bytes.truncate(read);
+    Ok((read <= limit).then_some(bytes))
+}
 
 fn file_too_large_message() -> String {
     gettext("That file is too large to be a list of servers.")
@@ -907,6 +904,7 @@ fn local_only_tooltip(port: u32) -> String {
         .replace("%s", &port.to_string())
 }
 
+/// Toast text after an import. Kept out of macros so xgettext sees it.
 fn added_message(added: usize) -> String {
     if added == 0 {
         gettext("These servers were already added.")
@@ -927,4 +925,32 @@ fn subscription_updated_message(n: usize) -> String {
         n as u32,
     )
     .replace("%n", &n.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_stops_at_the_limit() {
+        // Like a pipe or a file in /proc, /dev/zero declares no size.
+        for (path, limit, read) in [
+            (
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+                1 << 20,
+                true,
+            ),
+            (
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+                10,
+                false,
+            ),
+            ("/dev/zero", 1 << 20, false),
+        ] {
+            let contents = glib::MainContext::new()
+                .block_on(read_up_to(&gio::File::for_path(path), limit))
+                .unwrap();
+            assert_eq!(contents.is_some(), read, "{path} up to {limit}");
+        }
+    }
 }
