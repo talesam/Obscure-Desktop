@@ -797,6 +797,51 @@ fn settings_changed_while_choosing_choose_again() {
 }
 
 #[test]
+fn picked_server_ends_the_choice() {
+    in_own_home("picked_server_ends_the_choice", async |t| {
+        // The one picked refuses pings: Automatic never takes it.
+        let ([picked], _bound) = free_ports().unwrap();
+        let ([live], _held) = live_servers();
+        let m = t.manager(&[picked, live]);
+        m.set_auto_select_from_ui(true);
+        // While the pings run, then while the servers are tried.
+        for tried in [false, true] {
+            for marked in [0, 1] {
+                m.select_server(&server_id(&m, marked));
+                t.server_answers(!tried);
+                let before = t.starts().len();
+                m.connect();
+                if tried {
+                    until(5, || t.starts().len() > before).await;
+                    assert_eq!(t.starts().last(), Some(&live));
+                }
+                m.select_server(&server_id(&m, 0));
+                // A setting must not start the choice again.
+                m.set_route_preset_from_ui("all");
+                m.set_route_preset_from_ui("smart");
+                t.server_answers(true);
+                until(10, || m.connected() && !m.busy()).await;
+                assert_eq!(t.starts().last(), Some(&picked), "{tried} {marked}");
+                assert_eq!(m.selected_name(), picked.to_string());
+                m.disconnect();
+                until(5, || idle(&m)).await;
+            }
+        }
+        // Nor does its removal.
+        t.server_answers(false);
+        let before = t.starts().len();
+        m.connect();
+        until(5, || t.starts().len() > before).await;
+        m.select_server(&server_id(&m, 0));
+        m.remove_server(&server_id(&m, 0));
+        t.server_answers(true);
+        until(5, || idle(&m)).await;
+        pause(500).await;
+        assert!(idle(&m));
+    });
+}
+
+#[test]
 fn server_removed_while_tried_is_left() {
     in_own_home("server_removed_while_tried_is_left", async |t| {
         let (ports, _held) = live_servers::<3>();

@@ -854,11 +854,14 @@ impl ConnectionManager {
         }
     }
 
+    /// The person picks a server, which ends the choice of Automatic.
     pub fn select_server(&self, id: &str) {
-        if !self.select(id) {
+        let marked = !self.select(id);
+        if marked && !(self.choosing() && self.imp().profiles.borrow().get(id).is_some()) {
             return;
         }
         self.imp().login.take();
+        self.imp().choosing.set(false);
         if self.busy() && !self.session_active() {
             // Chosen by hand while Automatic was still looking.
             self.stop_latency_test();
@@ -1007,7 +1010,7 @@ impl ConnectionManager {
     /// Starts the session over with the current choices. Without a session
     /// there is nothing to do: the next one reads them when it starts.
     fn reconnect(&self) {
-        let next = if self.imp().choosing.get() {
+        let next = if self.choosing() {
             Wish::ConnectedAnew
         } else {
             Wish::Reconnected
@@ -1031,6 +1034,15 @@ impl ConnectionManager {
     /// fastest-server test, which reads the settings only when it ends).
     fn session_active(&self) -> bool {
         self.imp().cmd_tx.borrow().is_some()
+    }
+
+    /// `true` when Automatic is still to find the server to connect to.
+    fn choosing(&self) -> bool {
+        match self.imp().wish.get() {
+            Wish::Disconnected | Wish::Reconnected => false,
+            Wish::Connected => self.imp().choosing.get() || !self.session_active(),
+            Wish::ConnectedAnew => true,
+        }
     }
 
     /// `true` while the selected server is the one of the session.
@@ -1378,7 +1390,7 @@ impl ConnectionManager {
             } => {
                 if !self.holds(&used) {
                     // Removed or changed while it was being tried.
-                    self.end_and(Wish::ConnectedAnew);
+                    self.reconnect();
                     return;
                 }
                 self.imp().login.take();
