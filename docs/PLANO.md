@@ -324,12 +324,12 @@ Verificado localmente: janela abre, `meson test` (4/4), `cargo test`, `cargo cli
   compila e testa sem rede depois do `prepare()`.
 - **Pendente de teste manual:** túnel real com senha, proxy em sessões reais do KDE e do GNOME,
   portais reais (atalho global, QR pela tela, autostart) e o pacote com `makepkg` em chroot limpo.
-- **Pendente:** 35 mensagens novas ou alteradas só em inglês e pt_BR; faltam nos outros 27 catálogos.
+- **Pendente:** 36 mensagens novas ou alteradas só em inglês e pt_BR; faltam nos outros 27 catálogos.
 - **Pendente (antes do Flatpak):** `gio::Settings` é usado em threads auxiliares, e o backend keyfile do
   GLib, usado sem dconf, não suporta isso: o app pode fechar ou deixar o proxy ligado. A parte do GNOME
   deve ir para o contexto principal.
 - **Limite conhecido:** trocar a porta local em Preferências não confere uma configuração
-  personalizada já salva; se ela escuta em outra porta, a conexão falha por tempo esgotado.
+  personalizada já salva; se ela escuta em outra porta, a conexão falha e diz qual porta falta.
 - **Limite conhecido:** com texto 1,5× em 360 px, o aviso no topo do editor do motor perde a última
   palavra (o `AdwBanner` mostra no máximo três linhas).
 
