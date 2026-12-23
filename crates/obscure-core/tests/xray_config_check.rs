@@ -2,7 +2,7 @@
 //!
 //! Skipped unless `OBSCURE_TEST_XRAY` points to a directory holding `xray`,
 //! `geoip.dat` and `geosite.dat` (e.g. `~/.local/share/obscure/core`).
-//! Tunnel mode is left out: `-test` would create the TUN device.
+//! Tunnel mode is left out.
 //!
 //! Run with: `cargo test -p obscure-core --test xray_config_check -- --nocapture`
 

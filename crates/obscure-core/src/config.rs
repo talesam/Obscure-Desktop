@@ -99,18 +99,25 @@ pub fn with_api(raw: &str, port: u16) -> Result<Value> {
     fields.insert("api".into(), api(port));
     fields.entry("stats").or_insert_with(|| json!({}));
     let mut config = Value::Object(fields);
-    if let Some(settings) = config
-        .get_mut("inbounds")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter(|inbound| inbound["protocol"] == "tun")
-        .find_map(|inbound| inbound.get_mut("settings")?.as_object_mut())
-        && settings.get("name").is_none_or(|name| name == "")
-    {
-        settings.insert("name".into(), TUN_NAME.into());
+    let inbounds = config.get_mut("inbounds").and_then(Value::as_array_mut);
+    if let Some(tunnel) = inbounds.into_iter().flatten().find(|i| is_tunnel(i)) {
+        let settings = &mut tunnel["settings"];
+        if settings.is_null() {
+            *settings = json!({});
+        }
+        if let Some(settings) = settings.as_object_mut()
+            && settings.get("name").is_none_or(|name| name == "")
+        {
+            settings.insert("name".into(), TUN_NAME.into());
+        }
     }
     Ok(config)
+}
+
+/// Xray reads the names of protocols in any case.
+fn is_tunnel(inbound: &Value) -> bool {
+    let protocol = inbound["protocol"].as_str();
+    protocol.is_some_and(|protocol| protocol.eq_ignore_ascii_case("tun"))
 }
 
 /// The network interface of the tunnel `config` creates.
@@ -119,8 +126,8 @@ pub fn tunnel_interface(config: &Value) -> &str {
     inbounds
         .into_iter()
         .flatten()
-        .filter(|inbound| inbound["protocol"] == "tun")
-        .find_map(|inbound| inbound["settings"]["name"].as_str())
+        .find(|inbound| is_tunnel(inbound))
+        .and_then(|tunnel| tunnel["settings"]["name"].as_str())
         .unwrap_or(TUN_NAME)
 }
 
@@ -759,6 +766,7 @@ mod tests {
                 json!([{ "protocol": "mixed" }, { "protocol": "tun", "settings": {} }]),
                 TUN_NAME,
             ),
+            (json!([5, { "protocol": "TUN" }]), TUN_NAME),
         ] {
             let raw = json!({ "inbounds": inbounds }).to_string();
             let config = with_api(&raw, 1).unwrap();
@@ -766,11 +774,7 @@ mod tests {
             assert_eq!(tunnel["settings"]["name"], name, "{raw}");
             assert_eq!(tunnel_interface(&config), name, "{raw}");
         }
-        for raw in [
-            "{}",
-            r#"{"inbounds":5}"#,
-            r#"{"inbounds":[5,{"protocol":"tun"}]}"#,
-        ] {
+        for raw in ["{}", r#"{"inbounds":5}"#, r#"{"inbounds":[5]}"#] {
             assert_eq!(
                 tunnel_interface(&with_api(raw, 1).unwrap()),
                 TUN_NAME,
