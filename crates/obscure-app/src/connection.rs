@@ -1674,8 +1674,9 @@ async fn run_session(
             policy.reset();
         }
         // The desktop keeps the proxy for a first restart, usually over in a
-        // moment. After that it has to work without us.
-        let mut direct = false;
+        // moment. After that it has to work without us. The routes of a tunnel
+        // are gone with its core.
+        let mut direct = params.apply_mode == ApplyMode::Tunnel;
         let candidate = running.candidate.clone();
         running = loop {
             let Some(delay) = policy.next_delay() else {
