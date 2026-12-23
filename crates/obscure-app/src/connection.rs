@@ -13,7 +13,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gio, glib::clone};
 use obscure_core::access::{AccessEvent, parse_access_line};
 use obscure_core::config::{
-    ConfigOptions, PROBE_TAGS, TUN_NAME, build, is_doh_address, listens_on, with_api,
+    ConfigOptions, PROBE_TAGS, build, is_doh_address, listens_on, tunnel_interface, with_api,
 };
 use obscure_core::core_manager::{Adoption, CoreManager, Progress};
 use obscure_core::latency::{free_ports, tcp_ping_all};
@@ -1785,11 +1785,12 @@ struct Running {
     api_port: u16,
 }
 
-/// The ports only the app and the core know.
-struct InternalPorts {
+/// What the app needs to know of the configuration it wrote.
+struct SessionConfig {
     api: u16,
     /// `None` with the user's own configuration, which has no such inbounds.
     probe: Option<[u16; TARGETS.len()]>,
+    tunnel_interface: String,
     /// Kept from other programs until the core listens.
     _held: Vec<tokio::net::TcpSocket>,
 }
@@ -1798,7 +1799,7 @@ struct InternalPorts {
 fn write_session_config(
     params: &SessionParams,
     server: &Server,
-) -> obscure_core::Result<InternalPorts> {
+) -> obscure_core::Result<SessionConfig> {
     let ([api, first, second], held) = free_ports()?;
     let mut probe = None;
     let config = match &params.config_override {
@@ -1824,9 +1825,10 @@ fn write_session_config(
         }
     };
     write_config(&paths::runtime_config_file(), &config)?;
-    Ok(InternalPorts {
+    Ok(SessionConfig {
         api,
         probe,
+        tunnel_interface: tunnel_interface(&config).to_owned(),
         _held: held,
     })
 }
@@ -1925,15 +1927,15 @@ async fn start_core(
     timeout: Duration,
     ui: &async_channel::Sender<UiEvent>,
 ) -> obscure_core::Result<Running> {
-    let ports = write_session_config(params, &candidate.server)?;
+    let config = write_session_config(params, &candidate.server)?;
     let mut core = supervisor
         .start(&paths::runtime_config_file(), params.local_port)
         .await?;
-    let Err(e) = wait_until_usable(params, ports.probe, timeout).await else {
+    let Err(e) = wait_until_usable(params, &config, timeout).await else {
         return Ok(Running {
             candidate: candidate.clone(),
             core,
-            api_port: ports.api,
+            api_port: config.api,
         });
     };
     let exited = core.check_exit();
@@ -1947,14 +1949,14 @@ async fn start_core(
 
 async fn wait_until_usable(
     params: &SessionParams,
-    probe_ports: Option<[u16; TARGETS.len()]>,
+    config: &SessionConfig,
     timeout: Duration,
 ) -> obscure_core::Result<()> {
     let tunnel = params.apply_mode == ApplyMode::Tunnel;
     if tunnel {
-        wait_until_routed(TUN_NAME, ROUTE_TIMEOUT).await?;
+        wait_until_routed(&config.tunnel_interface, ROUTE_TIMEOUT).await?;
     }
-    match probe_ports {
+    match config.probe {
         Some(ports) => wait_for_answer(&local_addresses(ports), timeout).await,
         // With the tunnel up, any connection goes through it.
         None if tunnel => wait_for_answer(&TUNNEL_TARGETS, timeout)

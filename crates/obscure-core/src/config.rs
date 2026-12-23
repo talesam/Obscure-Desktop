@@ -88,7 +88,7 @@ fn api(port: u16) -> Value {
 }
 
 /// The user's own configuration, with the API added so that traffic
-/// statistics keep working.
+/// statistics keep working, and a name for a tunnel that has none.
 ///
 /// # Errors
 ///
@@ -98,7 +98,30 @@ pub fn with_api(raw: &str, port: u16) -> Result<Value> {
         serde_json::from_str(raw).map_err(|e| Error::InvalidOverride(e.to_string()))?;
     fields.insert("api".into(), api(port));
     fields.entry("stats").or_insert_with(|| json!({}));
-    Ok(Value::Object(fields))
+    let mut config = Value::Object(fields);
+    if let Some(settings) = config
+        .get_mut("inbounds")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|inbound| inbound["protocol"] == "tun")
+        .find_map(|inbound| inbound.get_mut("settings")?.as_object_mut())
+        && settings.get("name").is_none_or(|name| name == "")
+    {
+        settings.insert("name".into(), TUN_NAME.into());
+    }
+    Ok(config)
+}
+
+/// The network interface of the tunnel `config` creates.
+pub fn tunnel_interface(config: &Value) -> &str {
+    let inbounds = config["inbounds"].as_array();
+    inbounds
+        .into_iter()
+        .flatten()
+        .filter(|inbound| inbound["protocol"] == "tun")
+        .find_map(|inbound| inbound["settings"]["name"].as_str())
+        .unwrap_or(TUN_NAME)
 }
 
 /// `true` when one of the inbounds of `config` accepts connections to
@@ -719,6 +742,41 @@ mod tests {
         assert_eq!(kept["stats"]["x"], 1);
         assert_eq!(kept["api"]["listen"], "127.0.0.1:10085");
         assert_eq!(with_api("{}", 1).unwrap()["stats"], json!({}));
+    }
+
+    #[test]
+    fn own_tunnel_keeps_its_name() {
+        for (inbounds, name) in [
+            (
+                json!([{ "protocol": "tun", "settings": { "name": "tun7" } }]),
+                "tun7",
+            ),
+            (
+                json!([{ "protocol": "tun", "settings": { "name": "" } }]),
+                TUN_NAME,
+            ),
+            (
+                json!([{ "protocol": "mixed" }, { "protocol": "tun", "settings": {} }]),
+                TUN_NAME,
+            ),
+        ] {
+            let raw = json!({ "inbounds": inbounds }).to_string();
+            let config = with_api(&raw, 1).unwrap();
+            let tunnel = config["inbounds"].as_array().unwrap().last().unwrap();
+            assert_eq!(tunnel["settings"]["name"], name, "{raw}");
+            assert_eq!(tunnel_interface(&config), name, "{raw}");
+        }
+        for raw in [
+            "{}",
+            r#"{"inbounds":5}"#,
+            r#"{"inbounds":[5,{"protocol":"tun"}]}"#,
+        ] {
+            assert_eq!(
+                tunnel_interface(&with_api(raw, 1).unwrap()),
+                TUN_NAME,
+                "{raw}"
+            );
+        }
     }
 
     #[test]
