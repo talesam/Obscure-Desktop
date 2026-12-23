@@ -652,7 +652,9 @@ impl CoreManager {
                 Ok(()) => {}
                 Err(Error::ConfigRejected(output)) => {
                     let installed = self.core_at(self.xray_path());
-                    if installed.test_config(config).await.is_err() {
+                    let accepted =
+                        tokio::time::timeout(self.test_limit, installed.test_config(config)).await;
+                    if !matches!(accepted, Ok(Ok(()))) {
                         return Ok(None);
                     }
                     crate::paths::write_private(&self.dir.join(REFUSED_FILE), version.as_bytes())?;
