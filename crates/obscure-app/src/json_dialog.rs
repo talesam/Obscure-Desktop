@@ -5,12 +5,13 @@ use adw::subclass::prelude::*;
 use gettextrs::gettext;
 use gtk::glib;
 use gtk::glib::clone;
+use obscure_core::Error;
 use obscure_core::config::listens_on;
 use obscure_core::paths;
 use obscure_core::supervisor::{Supervisor, write_config};
 
 use crate::connection::ConnectionManager;
-use crate::humanize::override_port_message;
+use crate::humanize::{error_message, override_port_message};
 use crate::window::{confirm, drop_custom_config};
 
 mod imp {
@@ -247,8 +248,12 @@ impl JsonDialog {
                         }
                     }
                     Ok(Err(e)) => {
-                        let msg =
-                            gettext("The engine rejected it: %s").replace("%s", &e.to_string());
+                        let msg = match &e {
+                            Error::ConfigRejected(_) => {
+                                gettext("The engine rejected it: %s").replace("%s", &e.to_string())
+                            }
+                            _ => error_message(&e),
+                        };
                         dialog.show_result(&msg, true);
                     }
                     Err(_) => {}

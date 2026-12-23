@@ -552,7 +552,7 @@ impl ObscureWindow {
         imp.manager_handlers.borrow_mut().extend(handlers);
         update_button(m);
 
-        m.connect_closure(
+        let failed_handler = m.connect_closure(
             "failed",
             false,
             glib::closure_local!(
@@ -569,7 +569,7 @@ impl ObscureWindow {
             ),
         );
 
-        m.connect_closure(
+        let settled_handler = m.connect_closure(
             "settled",
             false,
             glib::closure_local!(
@@ -578,6 +578,9 @@ impl ObscureWindow {
                 move |_m: ConnectionManager, id: String| win.hide_failure(&id)
             ),
         );
+        imp.manager_handlers
+            .borrow_mut()
+            .extend([failed_handler, settled_handler]);
 
         if let Some((id, msg)) = m.take_startup_warning() {
             self.show_failure(id, &msg);
